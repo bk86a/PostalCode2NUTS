@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [3.3.7] - 2026-12-03
+
+### Changed
+
+- `requirements.lock` pins fastapi 0.165.0, pydantic 2.14.4 and pydantic-core
+  2.50.5, matching the raised floors in `requirements.txt` (#231). Other pins
+  unchanged.
+- Dev: ruff floor raised to 0.17.6 (#230).
+
 ## [3.3.6] - 2026-11-24
 
 ### Changed
