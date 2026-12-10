@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [3.3.8] - 2026-12-10
+
+### Changed
+
+- `requirements.lock` pins uvicorn 0.55.0, httpx2 2.17.0 and httpcore2 2.17.0,
+  matching the raised floors in `requirements.txt` (#233). Other pins unchanged.
+
 ## [3.3.7] - 2026-12-03
 
 ### Changed
