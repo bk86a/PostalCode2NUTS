@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [3.3.9] - 2026-12-17
+
+### Changed
+
+- `requirements.lock` pins fastapi 0.166.0, uvicorn 0.56.0, httpx2 2.18.1,
+  httpcore2 2.18.1, pydantic-settings 2.16.4 and idna 3.21, matching the raised
+  floors in `requirements.txt` (#235). Other pins unchanged.
+- Lock header: regenerate into a fresh file; compiling over the existing lock
+  reuses stale hashes for bumped pins.
+
 ## [3.3.8] - 2026-12-10
 
 ### Changed
