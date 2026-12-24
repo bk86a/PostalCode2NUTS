@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [3.3.10] - 2026-12-24
+
+### Changed
+
+- `requirements.lock` pins fastapi 0.168.1, uvicorn 0.58.0 and idna 3.22,
+  matching the raised floors in `requirements.txt` (#237). Other pins unchanged.
+
 ## [3.3.9] - 2026-12-17
 
 ### Changed
