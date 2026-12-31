@@ -62,6 +62,10 @@ class NUTSResult(BaseModel):
             "EU/EFTA/candidate data; 'ITL' for UK data from the ONS NSPL."
         ),
     )
+    nuts_version: str = Field(
+        default="",
+        description="NUTS version the codes are in. UK results (code_system 'ITL') do not depend on it.",
+    )
     match_type: Literal["exact", "estimated", "approximate"] | None = Field(
         default=None,
         description="How the result was determined; null when no NUTS code was produced",
@@ -112,22 +116,36 @@ class PatternResponse(BaseModel):
     example: str | None = Field(default=None, description="Example postal code inputs")
 
 
+class VersionHealth(BaseModel):
+    postal_codes: int = Field(description="Postal codes loaded, UK excluded unless this is the default")
+    estimates: int
+    nuts_names: int
+    data_stale: bool
+    last_updated: str
+    pip_ready: bool = Field(description="True if this version's polygons loaded for /resolve")
+
+
 class HealthResponse(BaseModel):
     status: str
     total_postal_codes: int
     total_estimates: int
-    nuts_version: str
+    nuts_version: str = Field(description="Default NUTS version; the totals above describe it")
+    nuts_versions: dict[str, VersionHealth] = Field(
+        default_factory=dict, description="Status of every served NUTS version"
+    )
     total_nuts_names: int = Field(default=0, description="Number of NUTS region names loaded")
     extra_sources: int = Field(default=0, description="Number of extra ZIP source URLs configured")
     patterns_version: str = Field(description="Version of the postal_patterns.json file")
-    data_stale: bool = Field(description="True if serving expired cache after a failed TERCET refresh")
+    data_stale: bool = Field(description="True if any version is served from expired or incomplete data")
     last_updated: str = Field(
         description="ISO 8601 timestamp of when TERCET data was last successfully loaded"
     )
     token_db_stale: bool | None = None
     estimates_refresh_stale: bool | None = None
     geocoder_configured: bool = Field(default=False, description="True if PC2NUTS_PHOTON_URL is set")
-    pip_ready: bool = Field(default=False, description="True if NUTS polygons loaded for /resolve")
+    pip_ready: bool = Field(
+        default=False, description="True if NUTS polygons loaded for /resolve, for every served version"
+    )
     territories: int = Field(default=0, description="Number of territories in the registry")
 
 
@@ -166,6 +184,10 @@ class ResolveResponse(BaseModel):
     postal_code: str
     resolved_via: Literal["postal", "geocode", "none"] = Field(
         description="Which path produced the returned NUTS"
+    )
+    nuts_version: str = Field(
+        default="",
+        description="NUTS version the codes are in. UK results (code_system 'ITL') do not depend on it.",
     )
     match_type: str | None = Field(description="Postal-path match type")
     nuts1: str | None = None

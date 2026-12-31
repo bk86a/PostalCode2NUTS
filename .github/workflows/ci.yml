@@ -61,6 +61,7 @@ jobs:
               - 'Makefile'
               - 'docker-entrypoint.sh'
               - 'tercet_missing_codes.csv'
+              - 'tercet_missing_codes_2027.csv'
               - '.github/workflows/**'
 
   lint:

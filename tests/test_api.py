@@ -694,9 +694,9 @@ class TestAdminMemoryEndpoint:
         }
         # Module-scoped sizes are present and integer-valued
         for key in (
-            "data_loader._lookup",
-            "data_loader._estimates",
-            "data_loader._prefix_index_countries",
+            "data_loader.2027.lookup",
+            "data_loader.2027.estimates",
+            "data_loader.2027.prefix_index_countries",
             "auth._db_tokens",
         ):
             assert key in body["sizes"]

@@ -17,7 +17,7 @@ RUN useradd -r -s /bin/false appuser \
     && chown appuser:appuser /app/data
 
 COPY app/ ./app/
-COPY tercet_missing_codes.csv ./tercet_missing_codes.csv
+COPY tercet_missing_codes.csv tercet_missing_codes_2027.csv ./
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 

@@ -7,18 +7,20 @@ import importlib
 import httpx2 as httpx
 import pytest
 
+from app import data_loader
+
 
 @pytest.fixture(autouse=True)
 def reset_module_state(monkeypatch):
     """Reload the module before each test so module-scoped state doesn't leak.
 
     A refresh publishes a new estimates table by rebinding
-    data_loader._estimates, so give each test its own and restore it after.
+    data_loader.dataset("2024").estimates, so give each test its own and restore it after.
     """
     import app.estimates_refresh
     from app import data_loader
 
-    monkeypatch.setattr(data_loader, "_estimates", {})
+    monkeypatch.setattr(data_loader.dataset("2024"), "estimates", {})
     importlib.reload(app.estimates_refresh)
     yield
 
@@ -199,7 +201,7 @@ class TestRefreshOnce:
 
     @pytest.fixture
     def seed_estimates(self):
-        from app.data_loader import _estimates
+        _estimates = data_loader.dataset("2024").estimates
 
         _estimates.clear()
         for i in range(100):
@@ -360,7 +362,7 @@ class TestRefreshOnce:
     async def test_bootstrap_path_accepts_any_size(self, url):
         """When current is empty (first-ever fetch), the sanity guard must not block."""
         from app import estimates_refresh
-        from app.data_loader import _estimates
+        _estimates = data_loader.dataset("2024").estimates
 
         _estimates.clear()
         small_csv = self._csv([("DE", "99999", "high")])
@@ -475,7 +477,7 @@ class TestConcurrentRefresh:
 
     @pytest.fixture
     def seed_estimates(self):
-        from app.data_loader import _estimates
+        _estimates = data_loader.dataset("2024").estimates
 
         _estimates.clear()
         for i in range(100):
@@ -564,6 +566,7 @@ def _stub_settings(*, url: str = "", interval: int = 86400, max_mb: int = 64):
     """Build a minimal settings stub for tests that only need the new fields."""
 
     class _S:
+        estimates_refresh_nuts_version = "2024"
         estimates_refresh_url = url
         estimates_refresh_interval_seconds = interval
         max_estimates_download_mb = max_mb
@@ -594,7 +597,7 @@ class TestSwapIsAtomicForReaders:
         n = 200_000
         # Fill the table the autouse fixture installed (in place, so a module
         # that from-imported it sees the same object).
-        data_loader._estimates.update({("MT", f"{i:06d}"): dict(row) for i in range(n)})
+        data_loader.dataset("2024").estimates.update({("MT", f"{i:06d}"): dict(row) for i in range(n)})
         header = "COUNTRY_CODE,POSTAL_CODE,ESTIMATED_NUTS3,ESTIMATED_NUTS2,ESTIMATED_NUTS1,CONFIDENCE\n"
         body = (header + "".join(f"MT,{i:06d},MT001,MT00,MT0,high\n" for i in range(n + 1))).encode()
 
@@ -606,7 +609,7 @@ class TestSwapIsAtomicForReaders:
             nonlocal missing
             while not stop.is_set():
                 try:
-                    if "MT" not in data_loader.get_loaded_countries():
+                    if "MT" not in data_loader.get_loaded_countries("2024"):
                         missing += 1
                 except BaseException as exc:  # noqa: BLE001
                     errors.append(exc)

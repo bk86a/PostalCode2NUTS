@@ -21,7 +21,7 @@ _GEOJSON = {
 def test_load_from_local_path(tmp_path):
     p = tmp_path / "n.geojson"
     p.write_text(json.dumps(_GEOJSON))
-    pip = load_nuts_pip(url="http://x", path=str(p), cache_dir=str(tmp_path), client=None)
+    pip = load_nuts_pip(url="http://x", path=str(p), cache_dir=str(tmp_path), version="2027", client=None)
     assert pip.lookup(0.5, 0.5)["nuts3"] == "AB100"
 
 
@@ -40,10 +40,10 @@ def test_downloads_and_caches(tmp_path):
         return httpx.Response(200, content=buf.getvalue())
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    pip = load_nuts_pip(url="http://x/n.zip", path="", cache_dir=str(tmp_path), client=client)
+    pip = load_nuts_pip(url="http://x/n.zip", path="", cache_dir=str(tmp_path), version="2027", client=client)
     assert pip.lookup(0.5, 0.5)["nuts3"] == "AB100"
     # second call uses the cache, no new download
-    load_nuts_pip(url="http://x/n.zip", path="", cache_dir=str(tmp_path), client=client)
+    load_nuts_pip(url="http://x/n.zip", path="", cache_dir=str(tmp_path), version="2027", client=client)
     assert calls["n"] == 1
 
 
@@ -67,7 +67,7 @@ def test_non_zip_download_is_not_cached(tmp_path):
         transport=httpx.MockTransport(lambda r: httpx.Response(200, text="<html>oops</html>"))
     )
     with pytest.raises(ValueError):
-        load_nuts_pip(url="http://x/n.zip", path="", cache_dir=str(tmp_path), client=client)
+        load_nuts_pip(url="http://x/n.zip", path="", cache_dir=str(tmp_path), version="2027", client=client)
     assert not (tmp_path / "ref-nuts-polygons.geojson.zip").exists()
 
 
@@ -75,7 +75,7 @@ def test_corrupt_cache_is_replaced(tmp_path):
     (tmp_path / "ref-nuts-polygons.geojson.zip").write_bytes(b"<html>stale error page</html>")
     good = _zip_bytes(_MEMBER, json.dumps(_GEOJSON).encode())
     client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, content=good)))
-    pip = load_nuts_pip(url="http://x/n.zip", path="", cache_dir=str(tmp_path), client=client)
+    pip = load_nuts_pip(url="http://x/n.zip", path="", cache_dir=str(tmp_path), version="2027", client=client)
     assert pip.lookup(0.5, 0.5)["nuts3"] == "AB100"
 
 
@@ -88,4 +88,4 @@ def test_oversized_member_is_refused_before_parsing(tmp_path, monkeypatch):
     bomb = _zip_bytes(_MEMBER, b" " * 4096 + json.dumps(_GEOJSON).encode())
     client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, content=bomb)))
     with pytest.raises(ValueError, match="over the"):
-        load_nuts_pip(url="http://x/n.zip", path="", cache_dir=str(tmp_path), client=client)
+        load_nuts_pip(url="http://x/n.zip", path="", cache_dir=str(tmp_path), version="2027", client=client)
