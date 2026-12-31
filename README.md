@@ -17,7 +17,7 @@ Runs in two tiers, selected at deploy time: a low-cost **Lite** tier (postal cod
 
 ## Coverage
 
-Based on GISCO TERCET correspondence tables. The NUTS version is determined automatically from the configured TERCET base URL (default: NUTS-2024).
+Based on GISCO TERCET correspondence tables. Answers are in **NUTS 2027** by default; NUTS 2024 is available on request with `nuts_version=2024`. See [NUTS versions](#nuts-versions).
 
 **EU-27** (27 countries):
 Austria (AT), Belgium (BE), Bulgaria (BG), Croatia (HR), Cyprus (CY), Czechia (CZ), Denmark (DK), Estonia (EE), Finland (FI), France (FR), Germany (DE), Greece (EL), Hungary (HU), Ireland (IE), Italy (IT), Latvia (LV), Lithuania (LT), Luxembourg (LU), Malta (MT), Netherlands (NL), Poland (PL), Portugal (PT), Romania (RO), Slovakia (SK), Slovenia (SI), Spain (ES), Sweden (SE)
@@ -74,6 +74,38 @@ ITL is **not** a drop-in for NUTS-2016 UK: it diverges at L2 (41 vs 40 regions) 
 UK coverage is **optional and operator-configured** — the ~178 MB NSPL ZIP is not bundled. When `PC2NUTS_NSPL_URL` is unset (the default), UK is not served and `/lookup` answers `200` with `found: false`. Outward-code-only input (e.g. `SW1A`) resolves to the majority ITL3 for that outward code with `estimated`/medium confidence.
 
 > **Out of scope for ITL:** Crown Dependencies (Jersey JE, Guernsey GG, Isle of Man IM) and Gibraltar (GI) use UK-style postcodes but are not in ITL geography or NSPL. They are registered territories (see [Overseas regions and territories](#overseas-regions-and-territories)) with postal patterns of their own (`GY`, `JE`, `IM`, `GX11 1AA`): a well-formed code returns `200` with a `context` block and `nuts_coverage: "none"`, not an ITL result. A mainland UK code submitted under one of them answers `found: false`.
+
+## NUTS versions
+
+NUTS 2027 applies from 1 January 2027, and `/lookup` and `/resolve` answer in it by default.
+Pass `nuts_version=2024` to get the previous classification:
+
+```bash
+curl 'https://api.datatoolset.eu/PostalCode2NUTS/lookup?country=BE&postal_code=2000'                    # BE261
+curl 'https://api.datatoolset.eu/PostalCode2NUTS/lookup?country=BE&postal_code=2000&nuts_version=2024'  # BE211
+```
+
+- Every response states the version it is in (`nuts_version`).
+- Versions are never mixed: postal codes, estimates, region names and polygons all come from the
+  requested version. A version this instance does not serve is a `503`, never an answer from the other one.
+- UK results are ITL codes, which do not depend on the NUTS version.
+
+About 1.4 % of postal codes have a different NUTS3 code in 2027, concentrated in Bulgaria, Norway,
+Belgium, Poland, Germany and Italy. Details: [`docs/nuts_versions.md`](docs/nuts_versions.md).
+
+## Upgrading to 4.0.0
+
+- **The default classification changes from NUTS 2024 to NUTS 2027.** Clients that store or join on
+  2024 codes must add `nuts_version=2024`, or the instance can keep the old default with
+  `PC2NUTS_NUTS_VERSIONS=2024,2027`.
+- `PC2NUTS_TERCET_BASE_URL` no longer selects the version. Its `NUTS-YYYY` part is replaced by each
+  served version, so a value still naming 2024 keeps working.
+- `PC2NUTS_NUTS_GEOJSON_PATH` is used only for the version in its filename (`ref-nuts-2024-…`); the
+  other version's polygons are downloaded to the data directory (~160 MB, once).
+- Expect about 290 MB more memory per worker for the second version. `PC2NUTS_NUTS_VERSIONS=2027`
+  serves 2027 only.
+- The first start downloads the 2027 files and rebuilds the 2024 cache if UK support is enabled.
+- `GET /admin/memory` keys now carry the version (`data_loader.2027.lookup`).
 
 ## Upgrading to 3.0.0
 
@@ -140,7 +172,7 @@ value — one codebase, one image.
 | Selected by | `PC2NUTS_PHOTON_URL` unset | `PC2NUTS_PHOTON_URL` set |
 | Resolution | postal code → NUTS (5-tier) | postal → NUTS, then address → geocode → NUTS fallback |
 | Endpoints | `/lookup`, `/pattern`, `/health`, `/resolve`\* | same, with `/resolve` geocoding active |
-| Extra infrastructure | none | komoot Photon + NUTS-2024 polygons (~160 MB, auto-cached) |
+| Extra infrastructure | none | komoot Photon + NUTS polygons (~160 MB per version, auto-cached) |
 | Footprint | ~35 MB data | ~100× (dominated by the Photon index) |
 | Best for | high throughput, low cost, exact postal coverage | maximum coverage, messy/partial addresses |
 
@@ -194,7 +226,7 @@ can't resolve. It needs two things beyond Lite:
    ```
 
 2. **NUTS polygons.** On first Full-tier startup the app downloads the GISCO
-   NUTS-2024 (1:1M) polygons into `PC2NUTS_DATA_DIR` and caches them. To avoid the
+   NUTS (1:1M) polygons of each served version into `PC2NUTS_DATA_DIR` and caches them. To avoid the
    download, pre-seed the file and set `PC2NUTS_NUTS_GEOJSON_PATH`.
 
 > **Hardware & space (Full tier).** Budget disk for the Photon index — roughly
@@ -327,6 +359,7 @@ Every response includes:
 | Field | Description |
 |-------|-------------|
 | `code_system` | Territorial scheme of the `nuts{1,2,3}` fields: `NUTS` for EU/EFTA/candidate data, `ITL` for UK data (see [United Kingdom (ITL)](#united-kingdom-itl)) |
+| `nuts_version` | NUTS version the codes are in: `2027` (default) or `2024` |
 | `match_type` | How the result was determined: `exact`, `estimated`, or `approximate` |
 | `nuts{1,2,3}_name` | Human-readable region name (Latin script), or `null` if unavailable |
 | `nuts{1,2,3}_confidence` | Confidence score (0.0–1.0) for each NUTS level |
@@ -541,14 +574,24 @@ Returns service status and data statistics.
 ```json
 {
   "status": "ok",
-  "total_postal_codes": 830032,
-  "total_estimates": 6477,
-  "total_nuts_names": 2190,
-  "nuts_version": "2024",
+  "total_postal_codes": 859077,
+  "total_estimates": 2605,
+  "total_nuts_names": 2213,
+  "nuts_version": "2027",
+  "nuts_versions": {
+    "2027": {
+      "postal_codes": 859077, "estimates": 2605, "nuts_names": 2213,
+      "data_stale": false, "last_updated": "2027-01-01T12:00:00+00:00", "pip_ready": false
+    },
+    "2024": {
+      "postal_codes": 830033, "estimates": 7158, "nuts_names": 1971,
+      "data_stale": false, "last_updated": "2027-01-01T12:00:00+00:00", "pip_ready": false
+    }
+  },
   "extra_sources": 0,
   "patterns_version": "1.2",
   "data_stale": false,
-  "last_updated": "2025-01-15T12:00:00+00:00",
+  "last_updated": "2027-01-01T12:00:00+00:00",
   "token_db_stale": null,
   "estimates_refresh_stale": null,
   "geocoder_configured": false,
@@ -560,15 +603,17 @@ Returns service status and data statistics.
 | Field | Description |
 |-------|-------------|
 | `status` | `ok` if data is loaded, `no_data` otherwise |
+| `nuts_version` | Default NUTS version; the `total_*` fields and `last_updated` describe it |
+| `nuts_versions` | The same figures for every served version |
 | `total_nuts_names` | Number of NUTS region names loaded (0 if names CSV unavailable) |
 | `extra_sources` | Number of extra ZIP source URLs configured (0 when not using extra sources) |
 | `patterns_version` | Version of the `postal_patterns.json` file |
-| `data_stale` | `true` if serving expired cache after a failed TERCET refresh |
+| `data_stale` | `true` if any version is served from an expired cache or an incomplete download |
 | `last_updated` | ISO 8601 timestamp of when TERCET data was last successfully loaded |
 | `token_db_stale` | `true` if the DB-backed trusted-token registry failed its last refresh; `null` if `PC2NUTS_TOKEN_DB_URL` is unset |
 | `estimates_refresh_stale` | `true` if the last periodic estimates refresh failed; `null` if `PC2NUTS_ESTIMATES_REFRESH_URL` is unset |
 | `geocoder_configured` | `true` if `PC2NUTS_PHOTON_URL` is set (Full tier active) |
-| `pip_ready` | `true` if NUTS polygons are loaded, i.e. point-in-polygon resolution is available for `/resolve` |
+| `pip_ready` | `true` if NUTS polygons are loaded for every served version, i.e. point-in-polygon resolution is available for `/resolve` |
 | `territories` | Number of entries in the territory registry (currently 26) |
 
 ## Error handling
@@ -761,12 +806,13 @@ All settings are overridable via environment variables prefixed with `PC2NUTS_`:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `PC2NUTS_TERCET_BASE_URL` | *(from `settings.json`, currently NUTS-2024)* | GISCO TERCET base URL. The NUTS version is derived from this URL. |
+| `PC2NUTS_NUTS_VERSIONS` | `2027,2024` | NUTS versions to load. The first is the default for requests without `nuts_version`. |
+| `PC2NUTS_TERCET_BASE_URL` | *(from `settings.json`)* | GISCO TERCET base URL. Its `NUTS-YYYY` part is replaced by each served version. |
 | `PC2NUTS_DATA_DIR` | `./data` | Cache directory for downloaded ZIPs and SQLite DB |
 | `PC2NUTS_DB_CACHE_TTL_DAYS` | `30` | Days between automatic TERCET data refreshes. If the refresh fails, the service falls back to the previous data and sets `data_stale: true` in the health endpoint. |
 | `PC2NUTS_DB_PARTIAL_RETRY_HOURS` | `24` | If a refresh loads only some countries, the missing ones are kept from the previous data, `data_stale` is `true`, and the download is retried after this many hours instead of after the full TTL. |
-| `PC2NUTS_ESTIMATES_CSV` | `./tercet_missing_codes.csv` | Path to the estimates CSV. Loaded automatically at startup if the file exists. |
-| `PC2NUTS_EXTRA_SOURCES` | *(empty)* | Comma-separated list of ZIP URLs containing additional postal code data. Loaded after TERCET; entries overwrite TERCET data. |
+| `PC2NUTS_ESTIMATES_CSV` | `./tercet_missing_codes.csv` | Path to the NUTS 2024 estimates CSV. The 2027 file is looked up next to it with a `_2027` suffix (`tercet_missing_codes_2027.csv`). |
+| `PC2NUTS_EXTRA_SOURCES` | *(empty)* | Comma-separated list of ZIP URLs containing additional postal code data. Loaded after TERCET; entries overwrite TERCET data. Each source applies to one NUTS version, see [Extra data sources](#extra-data-sources). |
 | `PC2NUTS_NSPL_URL` | *(empty)* | URL to the latest [NSPL](https://geoportal.statistics.gov.uk/) ZIP from the ONS Open Geography Portal. Enables UK (ITL) support; when unset, UK is unsupported. The URL changes each quarterly release, so update it accordingly. |
 | `PC2NUTS_UK_ITL_LOOKUP_URL` | *(empty — use bundled)* | Override for the bundled ONS LAD→ITL map (`app/uk_lad_itl.csv`). Point at a refreshed export in the same shape when ONS bumps the ITL vintage; empty uses the bundled map. |
 | `PC2NUTS_RATE_LIMIT` | `120/minute` | Rate limit for `/lookup` and `/pattern` endpoints. Uses [slowapi](https://github.com/laurentS/slowapi) syntax (e.g. `100/minute`, `5/second`). `/health` is exempt. The default leaves comfortable headroom under the measured aggregate ceiling (~30 RPS) — see [`docs/performance.md`](docs/performance.md) for the rationale. |
@@ -788,13 +834,14 @@ All settings are overridable via environment variables prefixed with `PC2NUTS_`:
 | `PC2NUTS_ACCESS_LOG_MAX_MB` | `10` | Maximum size of each access log file in MB before rotation. |
 | `PC2NUTS_ACCESS_LOG_BACKUP_COUNT` | `5` | Number of rotated access log files to keep (e.g. 5 x 10 MB = 50 MB max disk usage). |
 | `PC2NUTS_ESTIMATES_REFRESH_URL` | *(empty — feature disabled)* | When set, the worker periodically fetches this URL and replaces the in-memory estimates table. Recommended value: `https://raw.githubusercontent.com/bk86a/PostalCode2NUTS/main/tercet_missing_codes.csv`. |
+| `PC2NUTS_ESTIMATES_REFRESH_NUTS_VERSION` | `2024` | NUTS version of the codes behind `PC2NUTS_ESTIMATES_REFRESH_URL`. Set it to `2027` when pointing at `tercet_missing_codes_2027.csv`. |
 | `PC2NUTS_ESTIMATES_REFRESH_INTERVAL_SECONDS` | `86400` (24 h) | How often the periodic task fetches the URL. Set to `0` to disable the periodic loop while keeping the bootstrap fetch on startup. |
 | `PC2NUTS_PHOTON_URL` | _(unset)_ | Photon geocoder base URL. **Unset ⇒ Lite tier.** Set ⇒ Full tier. |
 | `PC2NUTS_PHOTON_TIMEOUT_SECONDS` | `5.0` | Request timeout (seconds) for calls to the Photon geocoder (Full tier). |
 | `PC2NUTS_PHOTON_TOTAL_TIMEOUT_SECONDS` | `10.0` | Budget (seconds) for one `/resolve` geocode across all its fallback queries. Once it is spent, `/resolve` answers from the postal-code result. |
 | `PC2NUTS_PHOTON_MAX_CONCURRENCY` | `16` | Maximum concurrent geocodes per worker. Above it, `/resolve` answers postal-only instead of queueing, so a slow Photon cannot tie up the threads `/lookup` needs. |
-| `PC2NUTS_NUTS_GEOJSON_URL` | GISCO NUTS-2024 1M zip | Source for NUTS polygons (Full tier); auto-downloaded + cached. |
-| `PC2NUTS_NUTS_GEOJSON_PATH` | _(unset)_ | Pre-seeded polygon file; skips the download when set. |
+| `PC2NUTS_NUTS_GEOJSON_URL` | GISCO NUTS 1M zip | Source for NUTS polygons (Full tier); auto-downloaded + cached. The year in the URL is replaced by each served version. |
+| `PC2NUTS_NUTS_GEOJSON_PATH` | _(unset)_ | Pre-seeded polygon file; skips the download for the version in its filename (`nuts-YYYY`), or for the default version if it names none. |
 | `PC2NUTS_RESOLVE_CONFIDENCE_THRESHOLD` | `0.85` | Geocode only when the postal `nuts3_confidence` is below this. |
 | `PC2NUTS_PIP_SNAP_KM` | `2.0` | Max distance to snap a just-outside point to the nearest same-country NUTS-3 region. `0` disables snapping. |
 
@@ -1038,7 +1085,7 @@ If all five tiers fail, the service returns `200` with `found: false` and a `mes
 
 On first startup the service downloads TERCET flat files (one ZIP per country), parses CSV/TSV contents, and builds an in-memory dict for O(1) lookups. Parsed data is then persisted to a SQLite cache so subsequent startups load in ~1 second instead of re-downloading and re-parsing.
 
-The SQLite cache is scoped by the NUTS version derived from the base URL (e.g. `postalcode2nuts_NUTS-2024.db`), TTL-checked, and written atomically. Changing the base URL to a new NUTS version automatically creates a separate cache.
+Each NUTS version has its own SQLite cache (e.g. `postalcode2nuts_NUTS-2027.db`), TTL-checked and written atomically.
 
 **Stale data fallback:** When the cache TTL expires and the service attempts a fresh download from TERCET, a failure (network error, server down) no longer results in empty data. Instead, the service falls back to the expired cache and continues serving lookups. The `/health` endpoint reports `data_stale: true` so monitoring systems can detect the condition. On the next restart the service will try to refresh again.
 
@@ -1100,7 +1147,7 @@ When new TERCET data is published and loaded, the service automatically removes 
 
 ### Configuration
 
-The service loads estimates automatically at startup from the CSV file configured via `PC2NUTS_ESTIMATES_CSV` (default: `./tercet_missing_codes.csv`). No manual import step is needed — just update the CSV and restart.
+The service loads estimates automatically at startup from the CSV file configured via `PC2NUTS_ESTIMATES_CSV` (default: `./tercet_missing_codes.csv`, plus `_2027` for NUTS 2027). No manual import step is needed — just update the CSV and restart.
 
 **CSV format:**
 
@@ -1134,6 +1181,9 @@ Set the `PC2NUTS_EXTRA_SOURCES` environment variable to a comma-separated list o
 export PC2NUTS_EXTRA_SOURCES="https://example.com/corrections_AT.zip,https://example.com/custom_data.zip"
 ```
 
+A source is loaded into the NUTS version in its filename (`..._NUTS-2024_...zip`), or into the
+default version if the filename names none, so its codes must belong to that version.
+
 **Expected ZIP/CSV format:**
 
 Each ZIP must contain one or more CSV files with at least two columns:
@@ -1141,7 +1191,7 @@ Each ZIP must contain one or more CSV files with at least two columns:
 | Column | Required | Aliases accepted |
 |--------|----------|-----------------|
 | Postal code | yes | `CODE`, `PC`, `POSTAL_CODE`, `POSTCODE`, `PC_FMT` |
-| NUTS3 code | yes | `NUTS3_2024` (current version), `NUTS3`, `NUTS_ID`, `NUTS` |
+| NUTS3 code | yes | `NUTS3_2027` / `NUTS3_2024` (the version being loaded), `NUTS3`, `NUTS_ID`, `NUTS` |
 | Country code | no | `COUNTRY_CODE`, `CC`, `CNTR_CODE` |
 
 Minimal example CSV:
@@ -1248,7 +1298,7 @@ For the simplest setup (single worker, no Redis, no persistence) drop both the `
 | Base image | `python:3.15-slim` |
 | User at runtime | `appuser` (non-root, switched by the entrypoint via `gosu`) |
 | Dependencies | Pinned and hash-verified via `requirements.lock` (`pip install --require-hashes`); base image pinned by digest |
-| Estimates CSV | Included (`tercet_missing_codes.csv`) |
+| Estimates CSV | Included (`tercet_missing_codes.csv` for 2024, `tercet_missing_codes_2027.csv`) |
 | Entrypoint | `/usr/local/bin/docker-entrypoint.sh` (chowns `/app/data`, drops privileges) |
 | uvicorn flags | `--proxy-headers --forwarded-allow-ips "${PC2NUTS_FORWARDED_ALLOW_IPS:-127.0.0.1}" --no-access-log` (proxy headers honoured only from the listed peers — set `PC2NUTS_FORWARDED_ALLOW_IPS` to your proxy; access log disabled so `/resolve` street/city query params never reach stdout — use `PC2NUTS_ACCESS_LOG_FILE` for sanitized access logging) |
 | Health check | Built-in (`/health`, 30s interval, 120s start period) |
@@ -1260,7 +1310,7 @@ For the simplest setup (single worker, no Redis, no persistence) drop both the `
 ```
 app/
 ├── main.py              # FastAPI app, endpoints (/lookup, /pattern, /resolve, /health, /)
-├── config.py            # Settings (env vars, country list, NUTS version derived from URL)
+├── config.py            # Settings (env vars, country list, served NUTS versions)
 ├── settings.json        # Countries, confidence map, approximate thresholds
 ├── data_loader.py       # TERCET download, parsing, SQLite cache, five-tier lookup
 ├── models.py            # Pydantic response models
@@ -1287,9 +1337,11 @@ tests/
 ├── test_token_db.py
 └── ...                  # full suite also covers estimates refresh, rate limiting, the Albania block resolver, etc.
 scripts/
+├── derive_estimates.py  # CLI: derive the 2027 estimates from the 2024 ones
 ├── import_estimates.py  # CLI: import pre-computed estimates into SQLite DB
 └── tokens.py            # CLI: manage trusted-token DB (init/add/list/revoke)
-tercet_missing_codes.csv # Pre-computed NUTS estimates for codes missing from TERCET
+tercet_missing_codes.csv # Pre-computed NUTS 2024 estimates for codes missing from TERCET
+tercet_missing_codes_2027.csv # The same for NUTS 2027, from scripts/derive_estimates.py
 Makefile                 # Standard targets: lint, format, test, run, docker-build
 ```
 
@@ -1364,7 +1416,7 @@ Add the country to the appropriate group (EU, EFTA, or candidate) and add a row 
 
 ### Optional
 
-- `tercet_missing_codes.csv` — add estimates for postal codes missing from TERCET
+- `tercet_missing_codes.csv` / `tercet_missing_codes_2027.csv` — add estimates for postal codes missing from TERCET
 - Delete the SQLite cache (`data/*.db`) to force a full rebuild on next restart
 
 No Python code changes are required.

@@ -27,8 +27,8 @@ def test_both_routes_agree_apart_from_the_echoed_country(client):
 
 
 def test_code_outside_the_named_territory_is_not_found_naming_the_territory(client, mock_data):
-    data_loader._lookup[("DK", "2100")] = "DK011"
-    data_loader._build_prefix_index()
+    data_loader.dataset().lookup[("DK", "2100")] = "DK011"
+    data_loader._build_prefix_index(data_loader.dataset())
     r = client.get("/lookup", params={"country": "GL", "postal_code": "2100"})
     assert r.status_code == 200
     body = r.json()
@@ -54,8 +54,8 @@ def test_territory_without_a_postal_system_answers_on_the_country_code(client):
 
 
 def test_outermost_region_keeps_its_nuts_codes(client, mock_data):
-    data_loader._lookup[("FR", "97400")] = "FRY40"
-    data_loader._build_prefix_index()
+    data_loader.dataset().lookup[("FR", "97400")] = "FRY40"
+    data_loader._build_prefix_index(data_loader.dataset())
     body = client.get("/lookup", params={"country": "RE", "postal_code": "97400"}).json()
     assert body["nuts3"] == "FRY40"
     assert body["context"]["status"] == "outermost_region"

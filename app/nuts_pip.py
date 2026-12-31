@@ -1,4 +1,4 @@
-"""Point-in-polygon NUTS-3 oracle over GISCO NUTS-2024 polygons (production).
+"""Point-in-polygon NUTS-3 oracle over GISCO NUTS polygons (production).
 
 Loads GISCO reference NUTS regions (EPSG:4326, level 3), builds an STRtree, and
 resolves a (lat, lon) to its NUTS 0/1/2/3 codes. NUTS codes are hierarchical, so

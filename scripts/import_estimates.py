@@ -25,13 +25,13 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from app.config import settings
 from app.data_loader import normalize_postal_code
 
-DEFAULT_CSV = PROJECT_ROOT / "tercet_missing_codes.csv"
+
+def _default_csv(version: str) -> Path:
+    return PROJECT_ROOT / settings.estimates_path(version).name
 
 
-def _default_db_path() -> Path:
-    from app.config import settings
-
-    return Path(settings.data_dir) / f"postalcode2nuts_NUTS-{settings.nuts_version}.db"
+def _default_db_path(version: str) -> Path:
+    return Path(settings.data_dir) / f"postalcode2nuts_NUTS-{version}.db"
 
 
 def import_estimates(csv_path: Path, db_path: Path) -> int:
@@ -124,8 +124,8 @@ def main():
     parser.add_argument(
         "--csv",
         type=Path,
-        default=DEFAULT_CSV,
-        help=f"Path to CSV file (default: {DEFAULT_CSV})",
+        default=None,
+        help="Path to CSV file (default: the bundled file for --nuts-version)",
     )
     parser.add_argument(
         "--db",
@@ -133,10 +133,16 @@ def main():
         default=None,
         help="Path to SQLite DB (default: auto-detected from settings)",
     )
+    parser.add_argument(
+        "--nuts-version",
+        default=settings.nuts_version,
+        choices=settings.nuts_versions,
+        help="NUTS version the estimates are in (default: %(default)s)",
+    )
     args = parser.parse_args()
 
-    db_path = args.db if args.db else _default_db_path()
-    import_estimates(args.csv, db_path)
+    version = args.nuts_version
+    import_estimates(args.csv or _default_csv(version), args.db or _default_db_path(version))
 
 
 if __name__ == "__main__":

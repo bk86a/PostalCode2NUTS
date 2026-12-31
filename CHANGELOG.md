@@ -6,6 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [4.0.0] - 2027-01-01
+
+### Changed
+
+- **Breaking:** `/lookup` and `/resolve` answer in NUTS 2027 by default. NUTS 2024
+  is served only when asked for with `nuts_version=2024`. See "Upgrading to 4.0.0"
+  in the README.
+- `PC2NUTS_TERCET_BASE_URL` no longer selects the NUTS version; its year, and the
+  one in `PC2NUTS_NUTS_GEOJSON_URL`, is replaced by each served version.
+- `/admin/memory` reports table sizes per version.
+
+### Added
+
+- `nuts_version` parameter (`2027`, `2024`) on `/lookup` and `/resolve`, echoed in
+  every response. A version the instance does not serve is a 503.
+- `PC2NUTS_NUTS_VERSIONS` (default `2027,2024`): versions to load, default first.
+- `/health` lists every served version under `nuts_versions`.
+- `tercet_missing_codes_2027.csv` and `scripts/derive_estimates.py`, which derives it.
+- `PC2NUTS_ESTIMATES_REFRESH_NUTS_VERSION` (default `2024`).
+
+### Fixed
+
+- IE and MT postal codes match the 2027 TERCET files, which pad them with
+  placeholders (`A75 XXXX`, `ATD 0000`).
+- A first build in which a country's file fails to download is marked incomplete
+  and retried on a restart after 24 h, instead of being cached as complete for 30 days.
+
 ## [3.3.11] - 2026-12-31
 
 ### Changed

@@ -10,12 +10,14 @@ from fastapi.testclient import TestClient
 def _reload_app(monkeypatch, photon_url, geojson_path=""):
     monkeypatch.setenv("PC2NUTS_PHOTON_URL", photon_url)
     monkeypatch.setenv("PC2NUTS_NUTS_GEOJSON_PATH", geojson_path)
+    monkeypatch.setenv("PC2NUTS_NUTS_VERSIONS", "2027")
     monkeypatch.setenv("PC2NUTS_TOKEN_DB_URL", "")
     monkeypatch.setenv("PC2NUTS_ESTIMATES_REFRESH_URL", "")
     import app.config as cfg
     importlib.reload(cfg)
     import app.main as main
     importlib.reload(main)
+    monkeypatch.setattr(main, "load_data", lambda: None)
     return main
 
 

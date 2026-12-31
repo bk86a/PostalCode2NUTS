@@ -13,6 +13,7 @@ import uuid
 import zipfile
 from collections import Counter
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -34,38 +35,61 @@ _MAX_NSPL_UNCOMPRESSED_SIZE = 1024 * 1024 * 1024  # 1 GB
 
 logger = logging.getLogger(__name__)
 
-# postal_code -> NUTS3 code, keyed by (country_code, normalized_postal_code)
-_lookup: dict[tuple[str, str], str] = {}
 
-# Pre-computed estimates keyed by (country_code, postal_code)
-_estimates: dict[tuple[str, str], dict] = {}
+@dataclass
+class Dataset:
+    """Everything needed to answer lookups in one NUTS version.
 
-# Prefix index: country_code -> prefix -> list of nuts3 codes
-_prefix_index: dict[str, dict[str, list[str]]] = {}
+    Versions never share rows, with one exception: UK codes are ITL, which does
+    not depend on the NUTS version, and at ~1.8M rows they dwarf everything
+    else. Only the default version holds them; see _dataset_for().
+    """
 
-# Sorted TERCET codes per (country_code, code length), for the Tier 3 border check
-_sorted_codes: dict[tuple[str, int], list[str]] = {}
+    version: str
 
-# Countries with a single NUTS3 region: country_code -> nuts3 code
-_single_nuts3: dict[str, str] = {}
+    # postal_code -> NUTS3 code, keyed by (country_code, normalized_postal_code)
+    lookup: dict[tuple[str, str], str] = field(default_factory=dict)
 
-# Country-level majority-vote fallback for countries where NUTS1/NUTS2
-# are unanimous but NUTS3 has a dominant winner (e.g. MT → MT0/MT00/MT001)
-_country_fallback: dict[str, dict] = {}
+    # Pre-computed estimates keyed by (country_code, postal_code)
+    estimates: dict[tuple[str, str], dict] = field(default_factory=dict)
 
-# NUTS region names: nuts_id -> name_latn
-_nuts_names: dict[str, str] = {}
+    # Prefix index: country_code -> prefix -> list of nuts3 codes
+    prefix_index: dict[str, dict[str, list[str]]] = field(default_factory=dict)
 
-# Outward-code index for lookup Tier 3.5 (UK): (country_code, outward) ->
-# (nuts3, agreement_ratio). Built from _lookup by majority vote at load time.
-_outward_lookup: dict[tuple[str, str], tuple[str, float]] = {}
+    # Sorted TERCET codes per (country_code, code length), for the Tier 3 border check
+    sorted_codes: dict[tuple[str, int], list[str]] = field(default_factory=dict)
 
-# Staleness tracking
-_data_stale: bool = False
-_data_loaded_at: str = ""
+    # Countries with a single NUTS3 region: country_code -> nuts3 code
+    single_nuts3: dict[str, str] = field(default_factory=dict)
 
-# Extra source tracking
-_extra_source_count: int = 0
+    # Country-level majority-vote fallback for countries where NUTS1/NUTS2
+    # are unanimous but NUTS3 has a dominant winner (e.g. MT → MT0/MT00/MT001)
+    country_fallback: dict[str, dict] = field(default_factory=dict)
+
+    # NUTS region names: nuts_id -> name_latn
+    nuts_names: dict[str, str] = field(default_factory=dict)
+
+    # Outward-code index for lookup Tier 3.5 (UK): (country_code, outward) ->
+    # (nuts3, agreement_ratio). Built from lookup by majority vote at load time.
+    outward_lookup: dict[tuple[str, str], tuple[str, float]] = field(default_factory=dict)
+
+    # Staleness tracking
+    stale: bool = False
+    loaded_at: str = ""
+
+    @property
+    def is_default(self) -> bool:
+        return self.version == settings.nuts_version
+
+    def clear(self) -> None:
+        self.lookup.clear()
+        self.estimates.clear()
+        self.nuts_names.clear()
+        self.outward_lookup.clear()
+        self.stale = False
+
+
+_datasets: dict[str, Dataset] = {}
 
 # Protects against concurrent reload
 _data_lock = threading.Lock()
@@ -96,43 +120,62 @@ def normalize_country(country_code: str) -> str:
     return cc
 
 
-def get_lookup_table() -> dict[tuple[str, str], str]:
-    return _lookup
+def dataset(version: str | None = None) -> Dataset:
+    """The dataset for a served NUTS version (default: the server's default)."""
+    version = version or settings.nuts_version
+    ds = _datasets.get(version)
+    if ds is None:
+        ds = _datasets.setdefault(version, Dataset(version))
+    return ds
 
 
-def get_estimates_table() -> dict[tuple[str, str], dict]:
-    return _estimates
+def _dataset_for(country_code: str, version: str | None) -> Dataset:
+    """Dataset answering for a normalised country code in the requested version."""
+    return dataset() if country_code == "UK" else dataset(version)
 
 
-def get_loaded_countries() -> set[str]:
+def get_lookup_table(version: str | None = None) -> dict[tuple[str, str], str]:
+    return dataset(version).lookup
+
+
+def get_estimates_table(version: str | None = None) -> dict[tuple[str, str], dict]:
+    return dataset(version).estimates
+
+
+def get_loaded_countries(version: str | None = None) -> set[str]:
     """Return the set of country codes that have data loaded.
 
     Includes estimate-only countries (e.g. AL): countries present solely in
     the estimates table with no TERCET file and no fallback entry.
     """
-    return (
-        {cc for cc, _ in _lookup}
-        | {cc for cc, _ in _estimates}
-        | set(_single_nuts3.keys())
+    ds = dataset(version)
+    countries = (
+        set(ds.prefix_index)
+        | {cc for cc, _ in ds.estimates}
+        | set(ds.single_nuts3)
         | territory_iso_codes()
         | set(AL_SUPPORTED)
     )
+    if "UK" in dataset().prefix_index:
+        countries.add("UK")
+    return countries
 
 
 def get_data_stale() -> bool:
-    return _data_stale
+    """True if any served version is running on stale or incomplete data."""
+    return any(dataset(v).stale for v in settings.nuts_versions)
 
 
-def get_data_loaded_at() -> str:
-    return _data_loaded_at
+def get_data_loaded_at(version: str | None = None) -> str:
+    return dataset(version).loaded_at
 
 
 def get_extra_source_count() -> int:
-    return _extra_source_count
+    return len(settings.extra_source_urls)
 
 
-def get_nuts_names() -> dict[str, str]:
-    return _nuts_names
+def get_nuts_names(version: str | None = None) -> dict[str, str]:
+    return dataset(version).nuts_names
 
 
 def _infer_country_from_url(url: str) -> str:
@@ -144,45 +187,55 @@ def _infer_country_from_url(url: str) -> str:
     return m.group(1) if m else ""
 
 
-def _extra_sources_hash() -> str:
-    """SHA-256 hash of joined extra source URLs (truncated to 16 hex chars).
+def _extra_sources_for(version: str) -> list[str]:
+    """Extra source URLs whose codes belong to `version`.
+
+    A NUTS-YYYY tag in the filename decides. An untagged source goes to the
+    default version only: loading it everywhere would mix classifications.
+    """
+    out = []
+    for url in settings.extra_source_urls:
+        m = re.search(r"NUTS-(\d{4})", url.rsplit("/", 1)[-1])
+        if (m.group(1) if m else settings.nuts_version) == version:
+            out.append(url)
+    return out
+
+
+def _extra_sources_hash(version: str) -> str:
+    """SHA-256 hash of the version's joined extra source URLs (16 hex chars).
 
     Returns empty string when no extra sources are configured.
     """
-    urls = settings.extra_source_urls
+    urls = _extra_sources_for(version)
     if not urls:
         return ""
     joined = ",".join(urls)
     return hashlib.sha256(joined.encode()).hexdigest()[:16]
 
 
-def _nspl_config_hash() -> str:
+def _nspl_config_hash(version: str) -> str:
     """SHA-256 hash (16 hex chars) of the UK/NSPL configuration.
 
     Returns empty string when NSPL is unconfigured, so a TERCET-only deployment's
     cache stays valid. Enabling, disabling, or changing PC2NUTS_NSPL_URL /
     PC2NUTS_UK_ITL_LOOKUP_URL changes the hash, busting the fast-path cache so UK
     rows are added (or dropped) on the next load instead of after TTL expiry.
+    Always empty for a non-default version, which holds no UK rows: changing the
+    default version therefore also rebuilds both caches.
     """
+    if version != settings.nuts_version:
+        return ""
     if not settings.nspl_url and not settings.uk_itl_lookup_url:
         return ""
     joined = settings.nspl_url + "|" + settings.uk_itl_lookup_url
     return hashlib.sha256(joined.encode()).hexdigest()[:16]
 
 
-def _load_extra_sources(client: httpx.Client, cache_dir: Path, *, deadline: float = 0) -> int:
+def _load_extra_sources(ds: Dataset, client: httpx.Client, cache_dir: Path, *, deadline: float = 0) -> int:
     """Download and parse extra data source ZIPs. Returns total entries written."""
-    global _extra_source_count
-
-    urls = settings.extra_source_urls
-    if not urls:
-        _extra_source_count = 0
-        return 0
-
-    _extra_source_count = len(urls)
     total = 0
 
-    for url in urls:
+    for url in _extra_sources_for(ds.version):
         # Validate URL scheme and extension
         if not url.lower().startswith(("http://", "https://")):
             logger.warning("Skipping extra source with invalid scheme: %s", url)
@@ -195,7 +248,7 @@ def _load_extra_sources(client: httpx.Client, cache_dir: Path, *, deadline: floa
         if not cc:
             logger.info("No country code in URL filename %s, will rely on CSV COUNTRY_CODE column", url)
 
-        count = _download_and_parse_zip(client, url, cc, cache_dir, overwrite=True, deadline=deadline)
+        count = _download_and_parse_zip(ds, client, url, cc, cache_dir, overwrite=True, deadline=deadline)
         if count > 0:
             logger.info("Extra source %s: loaded %d entries (overwrite mode)", url, count)
         else:
@@ -249,12 +302,16 @@ def _discover_zip_urls(client: httpx.Client, base_url: str) -> list[str]:
     return urls
 
 
-def _guess_zip_urls_for_country(base_url: str, country_code: str):
+# Postal code vintages published for each NUTS version, most likely first.
+_PC_YEARS = {"2024": ("2025", "2024", "2023", "2020"), "2027": ("2026", "2027", "2028")}
+
+
+def _guess_zip_urls_for_country(base_url: str, country_code: str, nuts_version: str):
     """Yield candidate ZIP URLs for a single country, most likely first."""
     base = base_url.rstrip("/")
-    for pc_year in ("2025", "2024", "2023", "2020"):
+    for pc_year in _PC_YEARS[nuts_version]:
         for version in ("v1.0", "v2.0", "v3.0", "v4.0"):
-            yield f"{base}/pc{pc_year}_{country_code}_NUTS-{settings.nuts_version}_{version}.zip"
+            yield f"{base}/pc{pc_year}_{country_code}_NUTS-{nuts_version}_{version}.zip"
 
 
 def _sniff_dialect(text: str) -> csv.Dialect | None:
@@ -266,30 +323,43 @@ def _sniff_dialect(text: str) -> csv.Dialect | None:
         return None
 
 
-def _parse_csv_content(text: str, country_code: str, *, overwrite: bool = False) -> int:
-    """Parse CSV/TSV content and populate the lookup table. Returns row count."""
-    return _apply_rows(_parse_csv_rows(text, country_code), overwrite=overwrite)
-
-
-def _apply_rows(rows: list[tuple[tuple[str, str], str]], *, overwrite: bool) -> int:
-    """Write parsed (key, nuts3) rows into _lookup. Returns the number of new keys."""
+def _apply_rows(ds: Dataset, rows: list[tuple[tuple[str, str], str]], *, overwrite: bool) -> int:
+    """Write parsed (key, nuts3) rows into ds.lookup. Returns the number of new keys."""
     count = 0
     for key, nuts3 in rows:
         if overwrite:
             # Last-write-wins: extra sources overwrite TERCET data
-            is_new = key not in _lookup
-            _lookup[key] = nuts3
+            is_new = key not in ds.lookup
+            ds.lookup[key] = nuts3
             if is_new:
                 count += 1
-        elif key not in _lookup:
+        elif key not in ds.lookup:
             # First-write-wins: discovery-phase data takes priority
-            _lookup[key] = nuts3
+            ds.lookup[key] = nuts3
             count += 1
     return count
 
 
-def _parse_csv_rows(text: str, country_code: str) -> list[tuple[tuple[str, str], str]]:
-    """Parse CSV/TSV content into (key, nuts3) rows without touching _lookup.
+def _tercet_key(cc: str, raw: str) -> str:
+    """Lookup key for a postal code as TERCET writes it.
+
+    The NUTS-2027 files pad IE routing keys and MT locality prefixes with
+    placeholders ("A75 XXXX", "ATD 0000"). User input is reduced to the bare
+    key by the country's tercet_map, so the file side must be reduced too.
+    """
+    from app.postal_patterns import POSTAL_PATTERNS, _apply_tercet_map
+
+    code = normalize_postal_code(raw)
+    tercet_map = (POSTAL_PATTERNS.get(cc) or {}).get("tercet_map", "")
+    # The other rules add to the code or drop part of it on purpose (LV prefix,
+    # UK outward) and describe user input only; the files already carry the key.
+    if tercet_map.startswith("truncate:") or tercet_map == "keep_alpha":
+        return _apply_tercet_map(code, tercet_map)
+    return code
+
+
+def _parse_csv_rows(text: str, country_code: str, nuts_version: str) -> list[tuple[tuple[str, str], str]]:
+    """Parse CSV/TSV content into (key, nuts3) rows without touching any dataset.
 
     Raises whatever the csv module raises on malformed input; callers apply
     the rows only once a whole file has parsed, so a rejected file leaves no
@@ -317,7 +387,7 @@ def _parse_csv_rows(text: str, country_code: str) -> list[tuple[tuple[str, str],
 
     # Find the NUTS3 column — prefer current version, never fall back to old versions
     nuts3_col = None
-    for candidate in (f"NUTS3_{settings.nuts_version}", "NUTS3", "NUTS_ID", "NUTS"):
+    for candidate in (f"NUTS3_{nuts_version}", "NUTS3", "NUTS_ID", "NUTS"):
         if candidate in fieldnames:
             nuts3_col = candidate
             break
@@ -359,7 +429,7 @@ def _parse_csv_rows(text: str, country_code: str) -> list[tuple[tuple[str, str],
         # Resolve country code: per-row CSV column takes priority, then function param
         row_cc = row.get(cc_orig, "").strip().upper() if cc_orig else ""
         cc = row_cc if row_cc else country_code.upper()
-        rows.append(((cc, normalize_postal_code(pc)), nuts3))
+        rows.append(((cc, _tercet_key(cc, pc)), nuts3))
 
     if skipped:
         logger.warning("Skipped %d rows with invalid NUTS3 codes for %s", skipped, country_code)
@@ -488,6 +558,7 @@ def _write_atomic(path: Path, content: bytes) -> None:
 
 
 def _download_and_parse_zip(
+    ds: Dataset,
     client: httpx.Client,
     url: str,
     country_code: str,
@@ -563,7 +634,7 @@ def _download_and_parse_zip(
                             break
                         except UnicodeDecodeError:
                             continue
-                    staged += _parse_csv_rows(text, country_code)
+                    staged += _parse_csv_rows(text, country_code, ds.version)
     except _UPSTREAM_PARSE_ERRORS as exc:
         # Drop the cached copy so a restart re-downloads instead of failing on
         # the same file for the rest of the cache TTL.
@@ -573,17 +644,17 @@ def _download_and_parse_zip(
     # Apply only once every member parsed: a file rejected half-way must not
     # leave some of its rows in place (that would also hide the country from
     # the carry-forward of an incomplete rebuild).
-    return _apply_rows(staged, overwrite=overwrite)
+    return _apply_rows(ds, staged, overwrite=overwrite)
 
 
-def _parse_nspl_csv(text: str, lad_to_itl3: dict[str, str]) -> int:
+def _parse_nspl_csv(ds: Dataset, text: str, lad_to_itl3: dict[str, str]) -> int:
     """Parse one NSPL CSV: postcode (pcds) + LAD (lad25cd) → ITL3 TL code.
 
     NSPL's own ``itl`` column holds ONS GSS entity codes, not the Eurostat ``TL``
     codes we emit — so we resolve via the LAD instead: each live postcode's LAD is
     translated to its ITL3 code through ``lad_to_itl3`` (see app.uk_itl). Only live
     postcodes (blank DOTERM) are kept; rows whose LAD is unmapped are skipped.
-    Returns the number of rows added to _lookup.
+    Returns the number of rows added to ds.lookup.
     """
     reader = csv.DictReader(io.StringIO(text))
     fieldnames = [f.strip().upper() for f in (reader.fieldnames or [])]
@@ -611,14 +682,14 @@ def _parse_nspl_csv(text: str, lad_to_itl3: dict[str, str]) -> int:
         if not pc or not itl3:
             continue
         key = ("UK", normalize_postal_code(pc))
-        if key not in _lookup:
-            _lookup[key] = itl3
+        if key not in ds.lookup:
+            ds.lookup[key] = itl3
             count += 1
     return count
 
 
-def _parse_nspl_zip(content: bytes, lad_to_itl3: dict[str, str]) -> int:
-    """Parse NSPL ZIP bytes and load live UK postcode → ITL3 rows into _lookup.
+def _parse_nspl_zip(ds: Dataset, content: bytes, lad_to_itl3: dict[str, str]) -> int:
+    """Parse NSPL ZIP bytes and load live UK postcode → ITL3 rows into ds.lookup.
 
     Returns the number of rows added. Raises zipfile.BadZipFile for invalid input.
     """
@@ -646,19 +717,21 @@ def _parse_nspl_zip(content: bytes, lad_to_itl3: dict[str, str]) -> int:
                     break
                 except UnicodeDecodeError:
                     continue
-            total += _parse_nspl_csv(text, lad_to_itl3)
+            total += _parse_nspl_csv(ds, text, lad_to_itl3)
     return total
 
 
-def _load_nspl(client: httpx.Client, url: str, cache_dir: Path, lad_to_itl3: dict[str, str]) -> int:
-    """Fetch the NSPL ZIP and load UK postcode → ITL3 entries into _lookup.
+def _load_nspl(
+    ds: Dataset, client: httpx.Client, url: str, cache_dir: Path, lad_to_itl3: dict[str, str]
+) -> int:
+    """Fetch the NSPL ZIP and load UK postcode → ITL3 entries into ds.lookup.
 
     Returns the number of rows added. Returns 0 when url is empty. An NSPL
     failure must never block TERCET-only operation, so on a fetch/parse failure
     the previously-cached nspl.zip is reused when present (a transient ONS outage
     must not silently drop UK support for a configured deployment). Terminated
     postcodes (non-blank DOTERM) are filtered out. UK registers in the loaded
-    country set automatically because its rows land in _lookup.
+    country set automatically because its rows land in ds.lookup.
     """
     if not url:
         return 0
@@ -667,25 +740,25 @@ def _load_nspl(client: httpx.Client, url: str, cache_dir: Path, lad_to_itl3: dic
         resp = _download_zip_conditional(client, url, {})
         if resp.status_code == 304:
             # Unchanged upstream — reload from the cached copy if we have one.
-            return _load_nspl_from_cache(cache_path, lad_to_itl3)
+            return _load_nspl_from_cache(ds, cache_path, lad_to_itl3)
         resp.raise_for_status()
         content = resp.content
         if not zipfile.is_zipfile(io.BytesIO(content)):
             logger.warning("NSPL response from %s is not a valid ZIP", url)
-            return _load_nspl_from_cache(cache_path, lad_to_itl3)
+            return _load_nspl_from_cache(ds, cache_path, lad_to_itl3)
         try:
             _write_atomic(cache_path, content)
         except OSError as exc:
             logger.warning("Failed to cache NSPL ZIP: %s", exc)
-        total = _parse_nspl_zip(content, lad_to_itl3)
+        total = _parse_nspl_zip(ds, content, lad_to_itl3)
         logger.info("NSPL loaded: %d live UK postcodes", total)
         return total
     except (httpx.HTTPError, DownloadTooLarge, OSError, *_UPSTREAM_PARSE_ERRORS) as exc:
         logger.warning("NSPL fetch failed (%s); trying cached copy", exc)
-        return _load_nspl_from_cache(cache_path, lad_to_itl3)
+        return _load_nspl_from_cache(ds, cache_path, lad_to_itl3)
 
 
-def _load_nspl_from_cache(cache_path: Path, lad_to_itl3: dict[str, str]) -> int:
+def _load_nspl_from_cache(ds: Dataset, cache_path: Path, lad_to_itl3: dict[str, str]) -> int:
     """Load UK rows from a previously-cached nspl.zip. Returns 0 if unavailable."""
     if not cache_path.is_file():
         return 0
@@ -693,7 +766,7 @@ def _load_nspl_from_cache(cache_path: Path, lad_to_itl3: dict[str, str]) -> int:
         content = cache_path.read_bytes()
         if not zipfile.is_zipfile(io.BytesIO(content)):
             return 0
-        total = _parse_nspl_zip(content, lad_to_itl3)
+        total = _parse_nspl_zip(ds, content, lad_to_itl3)
         logger.info("NSPL loaded from cache: %d live UK postcodes", total)
         return total
     except (OSError, *_UPSTREAM_PARSE_ERRORS) as exc:
@@ -701,12 +774,12 @@ def _load_nspl_from_cache(cache_path: Path, lad_to_itl3: dict[str, str]) -> int:
         return 0
 
 
-def _db_path() -> Path:
+def _db_path(version: str | None = None) -> Path:
     """Return the path for the SQLite cache DB, scoped by NUTS version."""
-    return Path(settings.data_dir) / f"postalcode2nuts_NUTS-{settings.nuts_version}.db"
+    return Path(settings.data_dir) / f"postalcode2nuts_NUTS-{version or settings.nuts_version}.db"
 
 
-def _db_is_valid(db: Path) -> bool:
+def _db_is_valid(db: Path, version: str) -> bool:
     """Check if the SQLite cache DB exists, matches current version, and is fresh."""
     if not db.is_file():
         return False
@@ -714,7 +787,7 @@ def _db_is_valid(db: Path) -> bool:
         with _db_connection(db) as con:
             cur = con.execute("SELECT key, value FROM metadata")
             meta = dict(cur.fetchall())
-        if meta.get("nuts_version") != settings.nuts_version:
+        if meta.get("nuts_version") != version:
             logger.info("DB cache version mismatch, will rebuild")
             return False
         if int(meta.get("entry_count", "0")) == 0:
@@ -730,11 +803,11 @@ def _db_is_valid(db: Path) -> bool:
             return False
         # Check if extra sources configuration changed
         stored_hash = meta.get("extra_sources_hash", "")
-        if stored_hash != _extra_sources_hash():
+        if stored_hash != _extra_sources_hash(version):
             logger.info("Extra sources configuration changed, will rebuild")
             return False
         # Check if NSPL / ITL-names configuration changed (enable/disable/URL swap)
-        if meta.get("nspl_config_hash", "") != _nspl_config_hash():
+        if meta.get("nspl_config_hash", "") != _nspl_config_hash(version):
             logger.info("NSPL configuration changed, will rebuild")
             return False
         return True
@@ -743,7 +816,7 @@ def _db_is_valid(db: Path) -> bool:
         return False
 
 
-def _load_estimates_from_db(db: Path) -> bool:
+def _load_estimates_from_db(ds: Dataset, db: Path) -> bool:
     """Load pre-computed estimates from the DB. Graceful if table is missing."""
     try:
         with _db_connection(db) as con:
@@ -758,7 +831,7 @@ def _load_estimates_from_db(db: Path) -> bool:
         if not rows:
             return False
         for cc, pc, n3, n2, n1, c3, c2, c1 in rows:
-            _estimates[(cc, pc)] = {
+            ds.estimates[(cc, pc)] = {
                 "nuts3": n3,
                 "nuts2": n2,
                 "nuts1": n1,
@@ -805,7 +878,7 @@ def parse_estimates_from_text(text: str) -> tuple[dict[tuple[str, str], dict], i
     return out, skipped
 
 
-def _load_estimates_from_csv(csv_path: Path) -> bool:
+def _load_estimates_from_csv(ds: Dataset, csv_path: Path) -> bool:
     """Load pre-computed estimates from a file into the live in-memory dict."""
     if not csv_path.is_file():
         return False
@@ -815,7 +888,7 @@ def _load_estimates_from_csv(csv_path: Path) -> bool:
     except (OSError, KeyError, ValueError, csv.Error) as exc:
         logger.warning("Failed to load estimates from CSV: %s", exc)
         return False
-    _estimates.update(parsed)
+    ds.estimates.update(parsed)
     if skipped:
         logger.warning("Skipped %d estimate rows with unknown confidence labels", skipped)
     if parsed:
@@ -823,17 +896,17 @@ def _load_estimates_from_csv(csv_path: Path) -> bool:
     return len(parsed) > 0
 
 
-def _revalidate_estimates() -> int:
+def _revalidate_estimates(ds: Dataset) -> int:
     """Remove estimates that now have exact matches and warn about inconsistencies.
 
-    Mutates _estimates in place, so only call it while no request is being
+    Mutates ds.estimates in place, so only call it while no request is being
     served (startup); runtime swaps go through publish_estimates().
     Returns count removed.
     """
-    return _drop_exact_matches(_estimates)
+    return _drop_exact_matches(ds, ds.estimates)
 
 
-def publish_estimates(new_table: dict) -> int:
+def publish_estimates(new_table: dict, version: str | None = None) -> int:
     """Replace the served estimates table while requests are in flight.
 
     The new table is filtered off to the side and published with a single
@@ -841,19 +914,19 @@ def publish_estimates(new_table: dict) -> int:
     or the whole new one, never one that changes while it iterates.
     Returns the size of the published table.
     """
-    global _estimates
+    ds = dataset(version)
     table = dict(new_table)
-    _drop_exact_matches(table)
+    _drop_exact_matches(ds, table)
     with _data_lock:
-        _estimates = table
+        ds.estimates = table
     return len(table)
 
 
-def _drop_exact_matches(table: dict) -> int:
+def _drop_exact_matches(ds: Dataset, table: dict) -> int:
     to_remove = []
     inconsistent = 0
     for key, est in table.items():
-        exact = _lookup.get(key)
+        exact = ds.lookup.get(key)
         if exact is not None:
             to_remove.append(key)
             # Warn if the estimate pointed to a different NUTS3 than the exact match
@@ -872,12 +945,12 @@ def _drop_exact_matches(table: dict) -> int:
     return len(to_remove)
 
 
-def _download_nuts_names(client: httpx.Client) -> int:
-    """Download NUTS region names CSV from GISCO and populate _nuts_names.
+def _download_nuts_names(ds: Dataset, client: httpx.Client) -> int:
+    """Download NUTS region names CSV from GISCO and populate ds.nuts_names.
 
     Returns the number of names loaded, or 0 on failure.
     """
-    url = f"https://gisco-services.ec.europa.eu/distribution/v2/nuts/csv/NUTS_AT_{settings.nuts_version}.csv"
+    url = f"https://gisco-services.ec.europa.eu/distribution/v2/nuts/csv/NUTS_AT_{ds.version}.csv"
     try:
         resp = _get_capped(client, url, limit_bytes=_max_download_bytes(), timeout=30)
         resp.raise_for_status()
@@ -912,7 +985,7 @@ def _download_nuts_names(client: httpx.Client) -> int:
             nuts_id = (row.get(nuts_id_col) or "").strip()
             name = (row.get(name_col) or "").strip()
             if nuts_id and name:
-                _nuts_names[nuts_id] = name
+                ds.nuts_names[nuts_id] = name
                 count += 1
     except csv.Error as exc:
         logger.warning("NUTS names CSV from %s unparseable after %d rows: %s", url, count, exc)
@@ -921,8 +994,8 @@ def _download_nuts_names(client: httpx.Client) -> int:
     return count
 
 
-def _load_uk_itl_bridge(client: httpx.Client) -> dict[str, str]:
-    """Load the LAD→ITL3 bridge and merge ITL region names into _nuts_names.
+def _load_uk_itl_bridge(ds: Dataset, client: httpx.Client) -> dict[str, str]:
+    """Load the LAD→ITL3 bridge and merge ITL region names into ds.nuts_names.
 
     Uses the bundled ONS map (app/uk_lad_itl.csv) by default; if
     PC2NUTS_UK_ITL_LOOKUP_URL is set, fetches a refreshed export in the same
@@ -945,12 +1018,12 @@ def _load_uk_itl_bridge(client: httpx.Client) -> dict[str, str]:
         lad_to_itl3, itl_names = uk_itl.load_bundled()
     # ITL region names join into the shared NUTS names table (TL codes resolve
     # via the same _resolve_names path; truncation gives ITL2/ITL1).
-    _nuts_names.update(itl_names)
+    ds.nuts_names.update(itl_names)
     logger.info("UK ITL bridge: %d LADs, %d ITL names", len(lad_to_itl3), len(itl_names))
     return lad_to_itl3
 
 
-def _load_nuts_names_from_db(db: Path) -> bool:
+def _load_nuts_names_from_db(ds: Dataset, db: Path) -> bool:
     """Load NUTS region names from SQLite cache. Graceful if table is missing."""
     try:
         with _db_connection(db) as con:
@@ -961,7 +1034,7 @@ def _load_nuts_names_from_db(db: Path) -> bool:
         if not rows:
             return False
         for nuts_id, name in rows:
-            _nuts_names[nuts_id] = name
+            ds.nuts_names[nuts_id] = name
         logger.info("Loaded %d NUTS region names from SQLite cache %s", len(rows), db.name)
         return True
     except sqlite3.Error as exc:
@@ -969,57 +1042,57 @@ def _load_nuts_names_from_db(db: Path) -> bool:
         return False
 
 
-def _resolve_names(nuts1: str, nuts2: str, nuts3: str) -> dict:
-    """Return a dict with nuts1_name, nuts2_name, nuts3_name from _nuts_names."""
+def _resolve_names(ds: Dataset, nuts1: str, nuts2: str, nuts3: str) -> dict:
+    """Return a dict with nuts1_name, nuts2_name, nuts3_name from ds.nuts_names."""
     return {
-        "nuts1_name": _nuts_names.get(nuts1),
-        "nuts2_name": _nuts_names.get(nuts2),
-        "nuts3_name": _nuts_names.get(nuts3),
+        "nuts1_name": ds.nuts_names.get(nuts1),
+        "nuts2_name": ds.nuts_names.get(nuts2),
+        "nuts3_name": ds.nuts_names.get(nuts3),
     }
 
 
-def _build_prefix_index() -> None:
+def _build_prefix_index(ds: Dataset) -> None:
     """Build a prefix index over all TERCET codes for runtime estimation."""
-    _prefix_index.clear()
-    for (cc, pc), nuts3 in _lookup.items():
-        if cc not in _prefix_index:
-            _prefix_index[cc] = {}
-        idx = _prefix_index[cc]
+    ds.prefix_index.clear()
+    for (cc, pc), nuts3 in ds.lookup.items():
+        if cc not in ds.prefix_index:
+            ds.prefix_index[cc] = {}
+        idx = ds.prefix_index[cc]
         # Index all prefixes from length 1 to len(pc)-1
         for length in range(1, len(pc)):
             prefix = pc[:length]
             if prefix not in idx:
                 idx[prefix] = []
             idx[prefix].append(nuts3)
-    _sorted_codes.clear()
-    for cc, pc in _lookup:
-        _sorted_codes.setdefault((cc, len(pc)), []).append(pc)
-    for codes in _sorted_codes.values():
+    ds.sorted_codes.clear()
+    for cc, pc in ds.lookup:
+        ds.sorted_codes.setdefault((cc, len(pc)), []).append(pc)
+    for codes in ds.sorted_codes.values():
         codes.sort()
-    total_prefixes = sum(len(v) for v in _prefix_index.values())
-    logger.info("Built prefix index: %d prefixes across %d countries", total_prefixes, len(_prefix_index))
+    total_prefixes = sum(len(v) for v in ds.prefix_index.values())
+    logger.info("Built prefix index: %d prefixes across %d countries", total_prefixes, len(ds.prefix_index))
 
     # Detect countries with a single NUTS3 region (e.g. LI → LI000)
-    _single_nuts3.clear()
+    ds.single_nuts3.clear()
     country_nuts3: dict[str, set[str]] = {}
-    for (cc, _pc), nuts3 in _lookup.items():
+    for (cc, _pc), nuts3 in ds.lookup.items():
         country_nuts3.setdefault(cc, set()).add(nuts3)
     for cc, nuts3_set in country_nuts3.items():
         if len(nuts3_set) == 1:
-            _single_nuts3[cc] = next(iter(nuts3_set))
+            ds.single_nuts3[cc] = next(iter(nuts3_set))
     # Merge in countries Eurostat treats as a single nationwide unit but for which
     # no TERCET file is published (e.g. ME → ME000).
     for cc, nuts3 in settings.single_nuts3_fallback.items():
-        _single_nuts3.setdefault(cc, nuts3)
-    if _single_nuts3:
-        logger.info("Single-NUTS3 countries: %s", ", ".join(sorted(_single_nuts3)))
+        ds.single_nuts3.setdefault(cc, nuts3)
+    if ds.single_nuts3:
+        logger.info("Single-NUTS3 countries: %s", ", ".join(sorted(ds.single_nuts3)))
 
-    # Country-level majority-vote fallback for countries NOT in _single_nuts3
+    # Country-level majority-vote fallback for countries NOT in ds.single_nuts3
     # where NUTS1 and NUTS2 are unanimous but NUTS3 has a dominant winner
-    _country_fallback.clear()
+    ds.country_fallback.clear()
     caps = settings.approximate_confidence_caps
     for cc, nuts3_set in country_nuts3.items():
-        if cc in _single_nuts3:
+        if cc in ds.single_nuts3:
             continue
         nuts1_set = {n[:3] for n in nuts3_set}
         nuts2_set = {n[:4] for n in nuts3_set}
@@ -1027,7 +1100,7 @@ def _build_prefix_index() -> None:
             continue
         # Count postal codes per NUTS3 to find dominant region
         nuts3_counts: Counter[str] = Counter()
-        for (c, _), n3 in _lookup.items():
+        for (c, _), n3 in ds.lookup.items():
             if c == cc:
                 nuts3_counts[n3] += 1
         total = sum(nuts3_counts.values())
@@ -1035,7 +1108,7 @@ def _build_prefix_index() -> None:
             continue
         winner, winner_count = nuts3_counts.most_common(1)[0]
         ratio = winner_count / total
-        _country_fallback[cc] = {
+        ds.country_fallback[cc] = {
             "nuts1": next(iter(nuts1_set)),
             "nuts1_confidence": 1.0,
             "nuts2": next(iter(nuts2_set)),
@@ -1043,22 +1116,22 @@ def _build_prefix_index() -> None:
             "nuts3": winner,
             "nuts3_confidence": round(min(ratio, caps["nuts3"]), 2),
         }
-    if _country_fallback:
+    if ds.country_fallback:
         logger.info(
             "Country-level fallback: %s",
-            ", ".join(f"{cc}→{v['nuts3']}" for cc, v in sorted(_country_fallback.items())),
+            ", ".join(f"{cc}→{v['nuts3']}" for cc, v in sorted(ds.country_fallback.items())),
         )
 
 
-def _build_outward_index(country_code: str) -> None:
-    """Populate _outward_lookup for one country by majority vote per outward code.
+def _build_outward_index(ds: Dataset, country_code: str) -> None:
+    """Populate ds.outward_lookup for one country by majority vote per outward code.
 
     Outward = the full normalised postcode minus its last three characters (UK
     convention). Codes shorter than four characters are skipped (no meaningful
     split). Used by lookup Tier 3.5 for outward-only or otherwise-unmatched input.
     """
     groups: dict[str, list[str]] = {}
-    for (cc, code), nuts3 in _lookup.items():
+    for (cc, code), nuts3 in ds.lookup.items():
         if cc != country_code or len(code) < 4:
             continue
         outward = code[:-3]
@@ -1068,18 +1141,18 @@ def _build_outward_index(country_code: str) -> None:
         counts = Counter(nuts3_list)
         winner, count = counts.most_common(1)[0]
         agreement = count / len(nuts3_list)
-        _outward_lookup[(country_code, outward)] = (winner, agreement)
+        ds.outward_lookup[(country_code, outward)] = (winner, agreement)
     if groups:
         logger.info("Built outward index for %s: %d outward codes", country_code, len(groups))
 
 
-def _code_neighbours(cc: str, postal_code: str) -> list[str]:
+def _code_neighbours(ds: Dataset, cc: str, postal_code: str) -> list[str]:
     """NUTS3 of the nearest TERCET codes below and above *postal_code*.
 
     Only codes of the same length count, so sort order matches numeric order
     for digit-only codes.
     """
-    codes = _sorted_codes.get((cc, len(postal_code)))
+    codes = ds.sorted_codes.get((cc, len(postal_code)))
     if not codes:
         return []
     lo = bisect.bisect_left(codes, postal_code)
@@ -1089,16 +1162,16 @@ def _code_neighbours(cc: str, postal_code: str) -> list[str]:
         keys.append(codes[lo - 1])
     if hi < len(codes):
         keys.append(codes[hi])
-    # .get(): a refresh may swap _lookup before this index is rebuilt
-    return [n3 for pc in keys if (n3 := _lookup.get((cc, pc)))]
+    # .get(): a refresh may swap ds.lookup before this index is rebuilt
+    return [n3 for pc in keys if (n3 := ds.lookup.get((cc, pc)))]
 
 
-def _estimate_by_prefix(cc: str, postal_code: str) -> dict | None:
+def _estimate_by_prefix(ds: Dataset, cc: str, postal_code: str) -> dict | None:
     """Runtime estimation via longest prefix match + majority vote.
 
     Returns a result dict with match_type='approximate' or None.
     """
-    idx = _prefix_index.get(cc)
+    idx = ds.prefix_index.get(cc)
     if not idx:
         return None
 
@@ -1137,7 +1210,7 @@ def _estimate_by_prefix(cc: str, postal_code: str) -> dict | None:
     # existing code just above or below lies in another region (HU 9497 sits
     # between 9495/HU221 and 9500/HU222). Cap every level at which a
     # neighbour disagrees with the winner.
-    neighbours = _code_neighbours(cc, postal_code)
+    neighbours = _code_neighbours(ds, cc, postal_code)
     if neighbours:
         border_cap = settings.approximate_border_cap
         if any(n != nuts3_winner for n in neighbours):
@@ -1152,6 +1225,7 @@ def _estimate_by_prefix(cc: str, postal_code: str) -> dict | None:
         return None
 
     return _build_result(
+        ds,
         "approximate",
         nuts3_winner,
         nuts1=nuts1_winner,
@@ -1162,7 +1236,7 @@ def _estimate_by_prefix(cc: str, postal_code: str) -> dict | None:
     )
 
 
-def _load_from_db(db: Path) -> bool:
+def _load_from_db(ds: Dataset, db: Path) -> bool:
     """Load the lookup table from SQLite cache. Returns True on success."""
     try:
         with _db_connection(db) as con:
@@ -1170,12 +1244,12 @@ def _load_from_db(db: Path) -> bool:
         if not rows:
             return False
         for cc, pc, nuts3 in rows:
-            _lookup[(cc, pc)] = nuts3
+            ds.lookup[(cc, pc)] = nuts3
         logger.info("Loaded %d entries from SQLite cache %s", len(rows), db.name)
         return True
     except sqlite3.Error as exc:
         logger.warning("Failed to load from DB cache: %s", exc)
-        _lookup.clear()
+        ds.lookup.clear()
         return False
 
 
@@ -1188,7 +1262,7 @@ def _db_is_partial(db: Path) -> bool:
     return row is not None and row[0] == "1"
 
 
-def _carry_forward_missing_countries(db: Path) -> set[str]:
+def _carry_forward_missing_countries(ds: Dataset, db: Path) -> set[str]:
     """Copy rows for countries the previous cache had but this rebuild lacks.
 
     A rebuild where some upstream files failed must not shrink the served
@@ -1197,7 +1271,7 @@ def _carry_forward_missing_countries(db: Path) -> set[str]:
     """
     if not db.is_file():
         return set()
-    have = {cc for cc, _ in _lookup}
+    have = {cc for cc, _ in ds.lookup}
     try:
         with _db_connection(db) as con:
             meta = dict(con.execute("SELECT key, value FROM metadata").fetchall())
@@ -1209,22 +1283,23 @@ def _carry_forward_missing_countries(db: Path) -> set[str]:
     # operator removed (NSPL unset, extra source dropped, country delisted)
     # must not be resurrected from the old snapshot.
     wanted = set(settings.countries)
-    if settings.nspl_url:
+    if settings.nspl_url and ds.is_default:
         wanted.add("UK")
-    if settings.extra_source_urls and meta.get("extra_sources_hash") == _extra_sources_hash():
+    extra_hash = _extra_sources_hash(ds.version)
+    if extra_hash and meta.get("extra_sources_hash") == extra_hash:
         # Unchanged extra sources may supply any country.
         wanted |= {cc for cc, _, _ in rows}
     missing: set[str] = set()
     for cc, pc, nuts3 in rows:
         if cc not in have and cc in wanted:
-            _lookup[(cc, pc)] = nuts3
+            ds.lookup[(cc, pc)] = nuts3
             missing.add(cc)
     if missing:
         logger.warning("Rebuild incomplete: carried forward %s from the previous cache", sorted(missing))
     return missing
 
 
-def _save_to_db(db: Path, *, partial: bool = False) -> None:
+def _save_to_db(ds: Dataset, db: Path, *, partial: bool = False) -> None:
     """Persist the lookup table and estimates to SQLite cache with atomic rename.
 
     partial=True marks a snapshot from an incomplete rebuild: _db_is_valid()
@@ -1258,7 +1333,7 @@ def _save_to_db(db: Path, *, partial: bool = False) -> None:
             )
             con.executemany(
                 "INSERT INTO lookup (country_code, postal_code, nuts3) VALUES (?, ?, ?)",
-                [(cc, pc, nuts3) for (cc, pc), nuts3 in _lookup.items()],
+                [(cc, pc, nuts3) for (cc, pc), nuts3 in ds.lookup.items()],
             )
             con.executemany(
                 "INSERT INTO estimates "
@@ -1276,24 +1351,24 @@ def _save_to_db(db: Path, *, partial: bool = False) -> None:
                         est["nuts2_confidence"],
                         est["nuts1_confidence"],
                     )
-                    for (cc, pc), est in _estimates.items()
+                    for (cc, pc), est in ds.estimates.items()
                 ],
             )
             con.execute("CREATE TABLE nuts_names (nuts_id TEXT PRIMARY KEY, name_latn TEXT NOT NULL)")
             con.executemany(
                 "INSERT INTO nuts_names (nuts_id, name_latn) VALUES (?, ?)",
-                list(_nuts_names.items()),
+                list(ds.nuts_names.items()),
             )
             con.executemany(
                 "INSERT INTO metadata (key, value) VALUES (?, ?)",
                 [
-                    ("nuts_version", settings.nuts_version),
+                    ("nuts_version", ds.version),
                     ("created_at", datetime.now(timezone.utc).isoformat()),
-                    ("entry_count", str(len(_lookup))),
-                    ("estimate_count", str(len(_estimates))),
-                    ("nuts_names_count", str(len(_nuts_names))),
-                    ("extra_sources_hash", _extra_sources_hash()),
-                    ("nspl_config_hash", _nspl_config_hash()),
+                    ("entry_count", str(len(ds.lookup))),
+                    ("estimate_count", str(len(ds.estimates))),
+                    ("nuts_names_count", str(len(ds.nuts_names))),
+                    ("extra_sources_hash", _extra_sources_hash(ds.version)),
+                    ("nspl_config_hash", _nspl_config_hash(ds.version)),
                     ("partial", "1" if partial else "0"),
                 ],
             )
@@ -1301,9 +1376,9 @@ def _save_to_db(db: Path, *, partial: bool = False) -> None:
         tmp.replace(db)
         logger.info(
             "Saved %d entries + %d estimates + %d names to SQLite cache %s",
-            len(_lookup),
-            len(_estimates),
-            len(_nuts_names),
+            len(ds.lookup),
+            len(ds.estimates),
+            len(ds.nuts_names),
             db.name,
         )
     except (sqlite3.Error, OSError) as exc:
@@ -1316,9 +1391,9 @@ class _DownloadTimeout(Exception):
 
 
 def _fetch_all(
-    base_url: str, countries: list[str], cache_dir: Path, deadline: float, loaded: set[str]
+    ds: Dataset, base_url: str, countries: list[str], cache_dir: Path, deadline: float, loaded: set[str]
 ) -> None:
-    """Fetch and parse every upstream source into the module tables.
+    """Fetch and parse every upstream source of one NUTS version into its dataset.
 
     Raises _DownloadTimeout once the deadline passes; rows parsed so far stay in
     place. `loaded` collects the TERCET countries that produced rows.
@@ -1335,7 +1410,7 @@ def _fetch_all(
                 cc = _infer_country_from_url(url)
                 if not cc:
                     continue
-                count = _download_and_parse_zip(client, url, cc, cache_dir, deadline=deadline)
+                count = _download_and_parse_zip(ds, client, url, cc, cache_dir, deadline=deadline)
                 if count > 0:
                     loaded.add(cc)
                     logger.info("Loaded %d entries for %s", count, cc)
@@ -1348,136 +1423,137 @@ def _fetch_all(
                 if time.monotonic() > deadline:
                     logger.warning("Startup timeout reached during country downloads")
                     raise _DownloadTimeout
-                for url in _guess_zip_urls_for_country(base_url, cc):
-                    count = _download_and_parse_zip(client, url, cc, cache_dir, deadline=deadline)
+                for url in _guess_zip_urls_for_country(base_url, cc, ds.version):
+                    count = _download_and_parse_zip(ds, client, url, cc, cache_dir, deadline=deadline)
                     if count > 0:
                         loaded.add(cc)
                         logger.info("Loaded %d entries for %s", count, cc)
                         break
 
         # Extra data sources (overwrite TERCET entries)
-        extra_count = _load_extra_sources(client, cache_dir, deadline=deadline)
+        extra_count = _load_extra_sources(ds, client, cache_dir, deadline=deadline)
         if extra_count:
             logger.info("Extra sources added %d entries (overwrite mode)", extra_count)
 
-        # NSPL (UK postcodes → ITL via the LAD bridge) — no-op when nspl_url unset
-        if settings.nspl_url:
-            lad_to_itl3 = _load_uk_itl_bridge(client)
-            nspl_count = _load_nspl(client, settings.nspl_url, cache_dir, lad_to_itl3)
+        # NSPL (UK postcodes → ITL via the LAD bridge) — no-op when nspl_url unset.
+        # ITL is independent of the NUTS version, so only the default holds it.
+        if settings.nspl_url and ds.is_default:
+            lad_to_itl3 = _load_uk_itl_bridge(ds, client)
+            nspl_count = _load_nspl(ds, client, settings.nspl_url, cache_dir, lad_to_itl3)
             if nspl_count > 0:
                 logger.info("Loaded %d entries for UK from NSPL", nspl_count)
 
         # NUTS region names
-        _download_nuts_names(client)
+        _download_nuts_names(ds, client)
 
 
 def load_data() -> None:
-    """Download all TERCET flat files and build the in-memory lookup table."""
-    global _data_stale, _data_loaded_at, _extra_source_count
-
+    """Load every served NUTS version, the default first."""
     with _data_lock:
-        if settings.nuts_version == "unknown":
-            logger.warning(
-                "Could not derive NUTS version from base URL '%s'. "
-                "URL guessing and DB caching may not work correctly.",
-                settings.tercet_base_url,
-            )
         if settings.db_cache_ttl_days < 1:
             logger.warning(
                 "PC2NUTS_DB_CACHE_TTL_DAYS=%d is less than 1, cache will always be considered expired.",
                 settings.db_cache_ttl_days,
             )
-
-        _lookup.clear()
-        _estimates.clear()
-        _nuts_names.clear()
-        _outward_lookup.clear()
-        _data_stale = False
-        _extra_source_count = len(settings.extra_source_urls)
-
-        start_time = time.monotonic()
-        deadline = start_time + settings.startup_timeout
-
-        # Ensure data directory exists
-        data_dir = Path(settings.data_dir)
-        data_dir.mkdir(parents=True, exist_ok=True)
-
-        estimates_csv = Path(settings.estimates_csv)
-
-        # Fast path: load from SQLite cache if valid
-        db = _db_path()
-        if _db_is_valid(db) and _load_from_db(db):
-            _data_loaded_at = _read_db_created_at(db)
-            # Still within the retry window of an incomplete rebuild: serve it,
-            # but keep reporting it as stale.
-            _data_stale = _db_is_partial(db)
-            if not _load_estimates_from_csv(estimates_csv):
-                _load_estimates_from_db(db)
-            _revalidate_estimates()
-            _load_nuts_names_from_db(db)
-            _build_prefix_index()
-            _build_outward_index("UK")
-            return
-
-        _lookup.clear()
-        cache_dir = data_dir / f"NUTS-{settings.nuts_version}"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-
-        base_url = settings.tercet_base_url
-        countries = settings.countries
-        timed_out = False
-        failed = False
-        loaded_countries: set[str] = set()
-
-        try:
-            _fetch_all(base_url, countries, cache_dir, deadline, loaded_countries)
-        except _DownloadTimeout:
-            timed_out = True
-        except Exception:  # noqa: BLE001 — any upstream surprise must still reach the stale-cache fallback
-            logger.exception("TERCET refresh aborted by an unexpected error")
-            failed = True
-
-        elapsed = time.monotonic() - start_time
-        logger.info(
-            "Data loading complete: %d postal codes across %d countries (%.1fs)",
-            len(_lookup),
-            len(loaded_countries),
-            elapsed,
-        )
-
-        if _lookup:
-            # Fresh download succeeded, possibly only in part (timeout, failed
-            # files, aborted run). Keep the previous snapshot's countries rather
-            # than shrinking the mapping, and mark the result so it is retried.
-            carried = _carry_forward_missing_countries(db)
-            incomplete = timed_out or failed or bool(carried)
-            _data_loaded_at = datetime.now(timezone.utc).isoformat()
-            if not _load_estimates_from_csv(estimates_csv):
-                _load_estimates_from_db(db)
-            _revalidate_estimates()
-            _save_to_db(db, partial=incomplete)
-            if incomplete:
-                _data_stale = True
-                logger.warning(
-                    "Rebuild incomplete — serving partial data, retrying after %d h",
-                    settings.db_partial_retry_hours,
-                )
-        elif db.is_file():
-            # Download failed but stale DB exists — fallback
-            _load_from_db(db)
-            _data_loaded_at = _read_db_created_at(db)
-            if not _load_estimates_from_csv(estimates_csv):
-                _load_estimates_from_db(db)
-            _revalidate_estimates()
-            _load_nuts_names_from_db(db)
-            _data_stale = True
-            logger.warning("TERCET refresh failed — serving stale cache")
-
-        _build_prefix_index()
-        _build_outward_index("UK")
+        for version in settings.nuts_versions:
+            _load_dataset(dataset(version))
 
 
-def _build_result(match_type: str, nuts3: str, nuts1: str = "", nuts2: str = "", **confidence) -> dict:
+def _load_dataset(ds: Dataset) -> None:
+    """Load one version from its SQLite cache, or download and build it."""
+    ds.clear()
+
+    start_time = time.monotonic()
+    deadline = start_time + settings.startup_timeout
+
+    # Ensure data directory exists
+    data_dir = Path(settings.data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    estimates_csv = settings.estimates_path(ds.version)
+
+    # Fast path: load from SQLite cache if valid
+    db = _db_path(ds.version)
+    if _db_is_valid(db, ds.version) and _load_from_db(ds, db):
+        ds.loaded_at = _read_db_created_at(db)
+        # Still within the retry window of an incomplete rebuild: serve it,
+        # but keep reporting it as stale.
+        ds.stale = _db_is_partial(db)
+        if not _load_estimates_from_csv(ds, estimates_csv):
+            _load_estimates_from_db(ds, db)
+        _revalidate_estimates(ds)
+        _load_nuts_names_from_db(ds, db)
+        _build_prefix_index(ds)
+        _build_outward_index(ds, "UK")
+        return
+
+    ds.lookup.clear()
+    cache_dir = data_dir / f"NUTS-{ds.version}"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    base_url = settings.tercet_url(ds.version)
+    countries = settings.countries
+    timed_out = False
+    failed = False
+    loaded_countries: set[str] = set()
+
+    try:
+        _fetch_all(ds, base_url, countries, cache_dir, deadline, loaded_countries)
+    except _DownloadTimeout:
+        timed_out = True
+    except Exception:  # noqa: BLE001 — any upstream surprise must still reach the stale-cache fallback
+        logger.exception("TERCET refresh aborted by an unexpected error")
+        failed = True
+
+    elapsed = time.monotonic() - start_time
+    logger.info(
+        "NUTS %s data loading complete: %d postal codes across %d countries (%.1fs)",
+        ds.version,
+        len(ds.lookup),
+        len(loaded_countries),
+        elapsed,
+    )
+
+    if ds.lookup:
+        # Fresh download succeeded, possibly only in part (timeout, failed
+        # files, aborted run). Keep the previous snapshot's countries rather
+        # than shrinking the mapping, and mark the result so it is retried.
+        carried = _carry_forward_missing_countries(ds, db)
+        # A first build has no snapshot to carry rows from, so a country whose
+        # file failed shows up only as absent. ME and the like have no file.
+        absent = set(countries) - {cc for cc, _ in ds.lookup} - set(settings.single_nuts3_fallback)
+        if absent:
+            logger.warning("NUTS %s: no data for %s", ds.version, ", ".join(sorted(absent)))
+        incomplete = timed_out or failed or bool(carried) or bool(absent)
+        ds.loaded_at = datetime.now(timezone.utc).isoformat()
+        if not _load_estimates_from_csv(ds, estimates_csv):
+            _load_estimates_from_db(ds, db)
+        _revalidate_estimates(ds)
+        _save_to_db(ds, db, partial=incomplete)
+        if incomplete:
+            ds.stale = True
+            logger.warning(
+                "Rebuild incomplete — serving partial data, retrying after %d h",
+                settings.db_partial_retry_hours,
+            )
+    elif db.is_file():
+        # Download failed but stale DB exists — fallback
+        _load_from_db(ds, db)
+        ds.loaded_at = _read_db_created_at(db)
+        if not _load_estimates_from_csv(ds, estimates_csv):
+            _load_estimates_from_db(ds, db)
+        _revalidate_estimates(ds)
+        _load_nuts_names_from_db(ds, db)
+        ds.stale = True
+        logger.warning("TERCET refresh failed — serving stale cache")
+
+    _build_prefix_index(ds)
+    _build_outward_index(ds, "UK")
+
+
+def _build_result(
+    ds: Dataset, match_type: str, nuts3: str, nuts1: str = "", nuts2: str = "", **confidence
+) -> dict:
     """Construct a lookup result dict with names resolved.
 
     If nuts1/nuts2 are not provided, they are derived from nuts3.
@@ -1499,7 +1575,7 @@ def _build_result(match_type: str, nuts3: str, nuts1: str = "", nuts2: str = "",
         "nuts2_confidence": confidence.get("nuts2_confidence", 1.0),
         "nuts3": nuts3,
         "nuts3_confidence": confidence.get("nuts3_confidence", 1.0),
-        **_resolve_names(n1, n2, nuts3),
+        **_resolve_names(ds, n1, n2, nuts3),
     }
 
 
@@ -1518,7 +1594,7 @@ def _matches_pattern(cc: str, raw: str) -> bool:
     return pat.match(cleaned.upper()) is not None
 
 
-def _lookup_cascade(country_code: str, postal_code: str) -> dict | None:
+def _lookup_cascade(country_code: str, postal_code: str, version: str | None = None) -> dict | None:
     """Look up NUTS codes for a given country + postal code.
 
     Tiered fall-through:
@@ -1536,19 +1612,21 @@ def _lookup_cascade(country_code: str, postal_code: str) -> dict | None:
     from app.postal_patterns import POSTAL_PATTERNS, extract_outward, extract_postal_code
 
     cc = normalize_country(country_code)
+    ds = _dataset_for(cc, version)
 
     extracted = extract_postal_code(cc, postal_code)
     key = (cc, extracted)
 
     # Tier 1: Exact TERCET match
-    nuts3 = _lookup.get(key)
+    nuts3 = ds.lookup.get(key)
     if nuts3 is not None:
-        return _build_result("exact", nuts3)
+        return _build_result(ds, "exact", nuts3)
 
     # Tier 2: Pre-computed estimate
-    est = _estimates.get(key)
+    est = ds.estimates.get(key)
     if est is not None:
         return _build_result(
+            ds,
             "estimated",
             est["nuts3"],
             nuts1=est["nuts1"],
@@ -1566,6 +1644,7 @@ def _lookup_cascade(country_code: str, postal_code: str) -> dict | None:
         if al_nuts3 is not None:
             conf = settings.confidence_map["high"]
             return _build_result(
+                ds,
                 "estimated",
                 al_nuts3,
                 nuts1_confidence=conf["nuts1"],
@@ -1581,11 +1660,12 @@ def _lookup_cascade(country_code: str, postal_code: str) -> dict | None:
     # so this tier is inert for everything except UK.
     outward = extract_outward(cc, postal_code)
     if outward is not None:
-        outward_hit = _outward_lookup.get((cc, outward))
+        outward_hit = ds.outward_lookup.get((cc, outward))
         if outward_hit is not None:
             o_nuts3, _agreement = outward_hit
             conf = settings.confidence_map["medium"]
             return _build_result(
+                ds,
                 "estimated",
                 o_nuts3,
                 nuts1_confidence=conf["nuts1"],
@@ -1603,14 +1683,15 @@ def _lookup_cascade(country_code: str, postal_code: str) -> dict | None:
     # of longer codes (HU "105" of "1052") and score a prefix ratio of 1.
     expected = (POSTAL_PATTERNS.get(cc) or {}).get("expected_digits")
     if not (expected and extracted.isdigit() and len(extracted) < expected):
-        approx = _estimate_by_prefix(cc, extracted)
+        approx = _estimate_by_prefix(ds, cc, extracted)
         if approx is not None:
             return approx
 
     # Tier 4: Country-level majority vote (unanimous NUTS1/2, dominant NUTS3)
-    fallback = _country_fallback.get(cc)
+    fallback = ds.country_fallback.get(cc)
     if fallback is not None:
         return _build_result(
+            ds,
             "approximate",
             fallback["nuts3"],
             nuts1=fallback["nuts1"],
@@ -1621,9 +1702,9 @@ def _lookup_cascade(country_code: str, postal_code: str) -> dict | None:
         )
 
     # Tier 5: Single-NUTS3 country fallback (e.g. LI → LI000)
-    nuts3 = _single_nuts3.get(cc)
+    nuts3 = ds.single_nuts3.get(cc)
     if nuts3 is not None:
-        return _build_result("estimated", nuts3)
+        return _build_result(ds, "estimated", nuts3)
 
     return None
 
@@ -1659,8 +1740,10 @@ def _territory_only_result(t) -> dict:
     }
 
 
-def lookup(country_code: str, postal_code: str) -> dict | None:
+def lookup(country_code: str, postal_code: str, version: str | None = None) -> dict | None:
     """Look up NUTS codes for a given country + postal code.
+
+    `version` is a served NUTS version; None means the server's default.
 
     Territory gate first (see app/territories.py), then the tier cascade:
 
@@ -1690,7 +1773,7 @@ def lookup(country_code: str, postal_code: str) -> dict | None:
             return None
 
     if t is None:
-        return _lookup_cascade(cc, postal_code)
+        return _lookup_cascade(cc, postal_code, version)
 
     # Extracted once, reused by the pattern guard and the tier-1 probe below —
     # validating the guard against the raw string let wide-prefix territories
@@ -1701,7 +1784,7 @@ def lookup(country_code: str, postal_code: str) -> dict | None:
         return None
 
     if t.in_nuts:
-        result = _lookup_cascade(probe_cc, postal_code)
+        result = _lookup_cascade(probe_cc, postal_code, version)
         if result is None:
             return None
         result["context"] = _territory_payload(t, "full")
@@ -1716,9 +1799,10 @@ def lookup(country_code: str, postal_code: str) -> dict | None:
     # territories likewise have no Eurostat rows by construction — an
     # attributed code would be listed as exact or prefix.
     if t.has_postal_system and not t.whole_country:
-        nuts3 = _lookup.get((probe_cc, extracted))
+        ds = _dataset_for(probe_cc, version)
+        nuts3 = ds.lookup.get((probe_cc, extracted))
         if nuts3 is not None:
-            result = _build_result("exact", nuts3)
+            result = _build_result(ds, "exact", nuts3)
             result["context"] = _territory_payload(t, "tercet_entry_only")
             return result
     return _territory_only_result(t)

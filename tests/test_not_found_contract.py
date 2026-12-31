@@ -88,7 +88,7 @@ class TestResolveNotFound:
     def test_nothing_resolves_is_200_found_false(self, client, monkeypatch):
         import app.main as main
 
-        monkeypatch.setattr(main, "lookup", lambda c, p: None)
+        monkeypatch.setattr(main, "lookup", lambda c, p, v: None)
         r = client.get("/resolve", params={"country": "DE", "postal_code": "99999"})
         assert r.status_code == 200
         body = r.json()

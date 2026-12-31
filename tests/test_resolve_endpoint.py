@@ -7,6 +7,8 @@ import httpx2 as httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from app import data_loader
+
 from shapely.geometry import box  # noqa: F401  (ensures shapely present)
 
 
@@ -29,6 +31,7 @@ def client(tmp_path, monkeypatch):
     p = tmp_path / "nuts.geojson"
     p.write_text(json.dumps(geojson))
     monkeypatch.setenv("PC2NUTS_NUTS_GEOJSON_PATH", str(p))
+    monkeypatch.setenv("PC2NUTS_NUTS_VERSIONS", "2027")
     monkeypatch.setenv("PC2NUTS_PHOTON_URL", "http://photon")
     monkeypatch.setenv("PC2NUTS_TOKEN_DB_URL", "")
     monkeypatch.setenv("PC2NUTS_ESTIMATES_REFRESH_URL", "")
@@ -39,12 +42,14 @@ def client(tmp_path, monkeypatch):
     import app.main as main
 
     importlib.reload(main)
+    monkeypatch.setattr(main, "load_data", lambda: None)
+    monkeypatch.setitem(data_loader.dataset().prefix_index, "BE", {})
 
     # Force a weak postal result + a geocode that lands at (5,5) inside DE111.
     monkeypatch.setattr(
         main,
         "lookup",
-        lambda c, p: {
+        lambda c, p, v=None: {
             "match_type": "approximate",
             "nuts1": "BE2",
             "nuts1_name": None,

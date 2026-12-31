@@ -37,7 +37,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from app.data_loader import (  # noqa: E402
-    _single_nuts3,
+    dataset,
     load_data,
     lookup,
     normalize_country,
@@ -79,7 +79,7 @@ def _bucket(result: dict | None, raw_pc: str, country: str) -> str:
     match_type = result.get("match_type", "unknown")
     # Tier 5 single-NUTS3 fallback also reports match_type=="estimated"; split it
     # out from genuine Tier 2 curated estimates so the fallback bucket is reachable.
-    if match_type == "estimated" and cc_norm in _single_nuts3:
+    if match_type == "estimated" and cc_norm in dataset().single_nuts3:
         return "estimated_fallback"
     return match_type
 

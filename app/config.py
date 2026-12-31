@@ -12,9 +12,16 @@ except (json.JSONDecodeError, OSError) as _exc:
     raise SystemExit(f"Fatal: failed to load {_settings_path}: {_exc}") from _exc
 
 
+# NUTS versions this code knows how to serve.
+SUPPORTED_NUTS_VERSIONS = ("2024", "2027")
+
 # Trusted tokens shorter than this are refused at startup. Matches the floor the
 # operator CLI already enforces on `scripts.tokens add --value`.
 MIN_TRUSTED_TOKEN_LENGTH = 32
+
+
+_TERCET_YEAR = re.compile(r"NUTS-\d{4}")
+_GEOJSON_YEAR = re.compile(r"nuts-(\d{4})", re.IGNORECASE)
 
 
 def _fatal(message: str) -> None:
@@ -36,7 +43,14 @@ def _parse_token_list(raw: str) -> frozenset[str]:
 
 
 class Settings(BaseSettings):
+    # Only the host and path matter: the NUTS-YYYY part is replaced by each
+    # served version, see tercet_url().
     tercet_base_url: str = _defaults["tercet_base_url"]
+    # Comma-separated versions to load; the first is what callers get when they
+    # do not pass nuts_version.
+    nuts_versions_raw: str = Field(
+        default=_defaults["nuts_versions"], validation_alias="PC2NUTS_NUTS_VERSIONS"
+    )
     data_dir: str = "./data"
     db_cache_ttl_days: int = 30
     # A cache saved from an incomplete rebuild (some upstream files failed and
@@ -44,6 +58,7 @@ class Settings(BaseSettings):
     # instead of after the full TTL — but not on every restart, so one
     # permanently broken upstream file cannot make each boot re-download all.
     db_partial_retry_hours: int = Field(default=24, ge=0)
+    # The NUTS 2024 estimates; other versions sit next to it, see estimates_path().
     estimates_csv: str = "./tercet_missing_codes.csv"
     extra_sources: str = ""
     trusted_tokens_raw: str = Field(default="", validation_alias="PC2NUTS_TRUSTED_TOKENS")
@@ -58,6 +73,10 @@ class Settings(BaseSettings):
     workers: int = Field(default=_defaults.get("workers", 1), ge=1)
     rate_limit_storage_uri: str | None = _defaults.get("rate_limit_storage_uri", None)
     estimates_refresh_url: str = ""
+    # The version the refresh URL's codes are in. 2024 by default, because that is
+    # what the long-published tercet_missing_codes.csv holds: applying it to
+    # another version would serve codes that do not exist there.
+    estimates_refresh_nuts_version: str = "2024"
     estimates_refresh_interval_seconds: int = Field(default=86400, ge=0)
     cache_max_age: int = _defaults.get("cache_max_age", 3600)
     startup_timeout: int = 300
@@ -84,8 +103,9 @@ class Settings(BaseSettings):
     # postal-only rather than queue on the shared threadpool, 40 threads).
     photon_total_timeout_seconds: float = Field(default=10.0, gt=0)
     photon_max_concurrency: int = Field(default=16, ge=1)
+    # As with tercet_base_url, the year is replaced by each served version.
     nuts_geojson_url: str = (
-        "https://gisco-services.ec.europa.eu/distribution/v2/nuts/download/ref-nuts-2024-01m.geojson.zip"
+        "https://gisco-services.ec.europa.eu/distribution/v2/nuts/download/ref-nuts-2027-01m.geojson.zip"
     )
     nuts_geojson_path: str = ""
     resolve_confidence_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
@@ -111,6 +131,27 @@ class Settings(BaseSettings):
                 "PC2NUTS_WORKERS > 1 requires PC2NUTS_RATE_LIMIT_STORAGE_URI to be set "
                 "(e.g. 'redis://host:6379/0'). Without shared storage the per-IP rate "
                 "limit would silently loosen by a factor of WORKERS."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_nuts_versions(self) -> "Settings":
+        versions = self.nuts_versions
+        unknown = [v for v in versions if v not in SUPPORTED_NUTS_VERSIONS]
+        if not versions or unknown:
+            _fatal(
+                f"PC2NUTS_NUTS_VERSIONS must list one or more of {', '.join(SUPPORTED_NUTS_VERSIONS)} "
+                f"(got '{self.nuts_versions_raw}')."
+            )
+        if len(versions) > 1 and not _TERCET_YEAR.search(self.tercet_base_url):
+            _fatal(
+                "PC2NUTS_TERCET_BASE_URL has no NUTS-YYYY part, so it cannot supply more than "
+                "one NUTS version. Set PC2NUTS_NUTS_VERSIONS to the single version it holds."
+            )
+        if self.estimates_refresh_url and self.estimates_refresh_nuts_version not in versions:
+            _fatal(
+                "PC2NUTS_ESTIMATES_REFRESH_NUTS_VERSION "
+                f"('{self.estimates_refresh_nuts_version}') is not in PC2NUTS_NUTS_VERSIONS."
             )
         return self
 
@@ -158,11 +199,37 @@ class Settings(BaseSettings):
 
     @property
     def nuts_version(self) -> str:
-        """Derive NUTS version from the base URL (e.g. 'NUTS-2024' → '2024')."""
-        m = re.search(r"NUTS-(\d{4})", self.tercet_base_url)
-        if m:
-            return m.group(1)
-        return "unknown"
+        """The default NUTS version: the first one listed."""
+        return self.nuts_versions[0]
+
+    @property
+    def nuts_versions(self) -> list[str]:
+        """Served NUTS versions, default first, without duplicates."""
+        return list(dict.fromkeys(v.strip() for v in self.nuts_versions_raw.split(",") if v.strip()))
+
+    def tercet_url(self, version: str) -> str:
+        """TERCET base URL for one version."""
+        return _TERCET_YEAR.sub(f"NUTS-{version}", self.tercet_base_url)
+
+    def geojson_path(self, version: str) -> str:
+        """Pre-seeded polygon file for one version, or '' to download it.
+
+        A file named for a year is used for that version only: a deployment that
+        still points at its 2024 file must not have 2027 answered from it. A name
+        without a year is taken to be the default version.
+        """
+        m = _GEOJSON_YEAR.search(Path(self.nuts_geojson_path).name)
+        return self.nuts_geojson_path if (m.group(1) if m else self.nuts_version) == version else ""
+
+    def geojson_url(self, version: str) -> str:
+        """Polygon download URL for one version."""
+        return _GEOJSON_YEAR.sub(lambda m: m.group(0)[:-4] + version, self.nuts_geojson_url)
+
+    def estimates_path(self, version: str) -> Path:
+        """Estimates CSV for one version: the configured file is NUTS 2024, the
+        others carry the version as a suffix (tercet_missing_codes_2027.csv)."""
+        base = Path(self.estimates_csv)
+        return base if version == "2024" else base.with_name(f"{base.stem}_{version}{base.suffix}")
 
     @property
     def confidence_map(self) -> dict:

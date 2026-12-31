@@ -333,7 +333,7 @@ class TestLoadNSPL:
         return buf.getvalue()
 
     def test_populates_lookup_via_lad_bridge(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(data_loader, "_lookup", {})
+        monkeypatch.setattr(data_loader.dataset(), "lookup", {})
         csv_text = (
             "pcds,lad25cd,doterm\n"
             "SW1A 2AA,E06000001,\n"
@@ -346,43 +346,43 @@ class TestLoadNSPL:
             return httpx.Response(200, content=content, headers={"ETag": '"v1"'})
 
         client = httpx.Client(transport=httpx.MockTransport(handler))
-        count = data_loader._load_nspl(client, "https://example.com/NSPL.zip", tmp_path, self.LAD_MAP)
+        count = data_loader._load_nspl(data_loader.dataset(), client, "https://example.com/NSPL.zip", tmp_path, self.LAD_MAP)
         assert count == 2
         # Emits TL codes (via LAD → ITL3), not NSPL's GSS itl column.
-        assert data_loader._lookup[("UK", "SW1A2AA")] == "TLC31"
-        assert data_loader._lookup[("UK", "AB10AA")] == "TLM50"
-        assert ("UK", "M19NS") not in data_loader._lookup
+        assert data_loader.dataset().lookup[("UK", "SW1A2AA")] == "TLC31"
+        assert data_loader.dataset().lookup[("UK", "AB10AA")] == "TLM50"
+        assert ("UK", "M19NS") not in data_loader.dataset().lookup
 
     def test_unmapped_lad_skipped(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(data_loader, "_lookup", {})
+        monkeypatch.setattr(data_loader.dataset(), "lookup", {})
         content = self._zip_bytes("pcds,lad25cd,doterm\nZZ1 1ZZ,E99999999,\n")
         client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, content=content)))
-        assert data_loader._load_nspl(client, "https://x/n.zip", tmp_path, self.LAD_MAP) == 0
+        assert data_loader._load_nspl(data_loader.dataset(), client, "https://x/n.zip", tmp_path, self.LAD_MAP) == 0
 
     def test_returns_zero_when_url_unset(self, tmp_path):
         client = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(404)))
-        assert data_loader._load_nspl(client, "", tmp_path, self.LAD_MAP) == 0
+        assert data_loader._load_nspl(data_loader.dataset(), client, "", tmp_path, self.LAD_MAP) == 0
 
     def test_swallows_exceptions(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(data_loader, "_lookup", {})
+        monkeypatch.setattr(data_loader.dataset(), "lookup", {})
 
         def handler(request):
             raise httpx.ConnectError("boom")
 
         client = httpx.Client(transport=httpx.MockTransport(handler))
-        assert data_loader._load_nspl(client, "https://example.com/x.zip", tmp_path, self.LAD_MAP) == 0
+        assert data_loader._load_nspl(data_loader.dataset(), client, "https://example.com/x.zip", tmp_path, self.LAD_MAP) == 0
 
     def test_non_zip_response_returns_zero(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(data_loader, "_lookup", {})
+        monkeypatch.setattr(data_loader.dataset(), "lookup", {})
 
         def handler(request):
             return httpx.Response(200, content=b"not a zip")
 
         client = httpx.Client(transport=httpx.MockTransport(handler))
-        assert data_loader._load_nspl(client, "https://example.com/x.zip", tmp_path, self.LAD_MAP) == 0
+        assert data_loader._load_nspl(data_loader.dataset(), client, "https://example.com/x.zip", tmp_path, self.LAD_MAP) == 0
 
     def test_transient_failure_reuses_cached_zip(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(data_loader, "_lookup", {})
+        monkeypatch.setattr(data_loader.dataset(), "lookup", {})
         # Seed the on-disk cache from a prior successful run.
         (tmp_path / "nspl.zip").write_bytes(self._zip_bytes("pcds,lad25cd,doterm\nSW1A 2AA,E06000001,\n"))
 
@@ -390,19 +390,19 @@ class TestLoadNSPL:
             raise httpx.ConnectError("ons down")
 
         client = httpx.Client(transport=httpx.MockTransport(handler))
-        count = data_loader._load_nspl(client, "https://example.com/x.zip", tmp_path, self.LAD_MAP)
+        count = data_loader._load_nspl(data_loader.dataset(), client, "https://example.com/x.zip", tmp_path, self.LAD_MAP)
         assert count == 1
-        assert data_loader._lookup[("UK", "SW1A2AA")] == "TLC31"
+        assert data_loader.dataset().lookup[("UK", "SW1A2AA")] == "TLC31"
 
     def test_nspl_failure_does_not_block_tercet(self, tmp_path, monkeypatch):
         """If NSPL is unreachable, previously-loaded TERCET data must still serve."""
-        monkeypatch.setattr(data_loader, "_lookup", {("AT", "1010"): "AT130"})
+        monkeypatch.setattr(data_loader.dataset(), "lookup", {("AT", "1010"): "AT130"})
 
         def handler(request):
             raise httpx.ConnectError("ons unavailable")
 
         client = httpx.Client(transport=httpx.MockTransport(handler))
-        nspl_count = data_loader._load_nspl(client, "https://ons.invalid/nspl.zip", tmp_path, self.LAD_MAP)
+        nspl_count = data_loader._load_nspl(data_loader.dataset(), client, "https://ons.invalid/nspl.zip", tmp_path, self.LAD_MAP)
         assert nspl_count == 0
         # AT lookup must still work (TERCET data untouched)
         result = data_loader.lookup("AT", "1010")
@@ -453,8 +453,8 @@ class TestUKOutwardLookup:
 class TestBuildOutwardIndex:
     def test_majority_vote(self, monkeypatch):
         monkeypatch.setattr(
-            data_loader,
-            "_lookup",
+            data_loader.dataset(),
+            "lookup",
             {
                 ("UK", "SW1A2AA"): "TLI32",
                 ("UK", "SW1A1AA"): "TLI32",
@@ -463,44 +463,44 @@ class TestBuildOutwardIndex:
                 ("UK", "M11AB"): "TLD45",
             },
         )
-        monkeypatch.setattr(data_loader, "_outward_lookup", {})
-        data_loader._build_outward_index("UK")
-        assert data_loader._outward_lookup[("UK", "SW1A")] == ("TLI32", pytest.approx(2 / 3))
-        assert data_loader._outward_lookup[("UK", "M1")] == ("TLD45", pytest.approx(1.0))
+        monkeypatch.setattr(data_loader.dataset(), "outward_lookup", {})
+        data_loader._build_outward_index(data_loader.dataset(), "UK")
+        assert data_loader.dataset().outward_lookup[("UK", "SW1A")] == ("TLI32", pytest.approx(2 / 3))
+        assert data_loader.dataset().outward_lookup[("UK", "M1")] == ("TLD45", pytest.approx(1.0))
 
     def test_skips_short_codes(self, monkeypatch):
-        monkeypatch.setattr(data_loader, "_lookup", {("UK", "AB1"): "TLC11"})
-        monkeypatch.setattr(data_loader, "_outward_lookup", {})
-        data_loader._build_outward_index("UK")
-        assert data_loader._outward_lookup == {}
+        monkeypatch.setattr(data_loader.dataset(), "lookup", {("UK", "AB1"): "TLC11"})
+        monkeypatch.setattr(data_loader.dataset(), "outward_lookup", {})
+        data_loader._build_outward_index(data_loader.dataset(), "UK")
+        assert data_loader.dataset().outward_lookup == {}
 
 
 class TestNSPLConfigHash:
     def test_empty_when_unconfigured(self, monkeypatch):
         monkeypatch.setattr(data_loader.settings, "nspl_url", "", raising=False)
         monkeypatch.setattr(data_loader.settings, "uk_itl_lookup_url", "", raising=False)
-        assert data_loader._nspl_config_hash() == ""
+        assert data_loader._nspl_config_hash(data_loader.settings.nuts_version) == ""
 
     def test_changes_when_url_set(self, monkeypatch):
         monkeypatch.setattr(data_loader.settings, "nspl_url", "", raising=False)
         monkeypatch.setattr(data_loader.settings, "uk_itl_lookup_url", "", raising=False)
-        empty = data_loader._nspl_config_hash()
+        empty = data_loader._nspl_config_hash(data_loader.settings.nuts_version)
         monkeypatch.setattr(data_loader.settings, "nspl_url", "https://ons/nspl.zip", raising=False)
-        assert data_loader._nspl_config_hash() != empty
-        assert data_loader._nspl_config_hash() != ""
+        assert data_loader._nspl_config_hash(data_loader.settings.nuts_version) != empty
+        assert data_loader._nspl_config_hash(data_loader.settings.nuts_version) != ""
 
     def test_db_invalidated_when_nspl_config_changes(self, tmp_path, monkeypatch):
         monkeypatch.setattr(data_loader.settings, "nspl_url", "", raising=False)
         monkeypatch.setattr(data_loader.settings, "uk_itl_lookup_url", "", raising=False)
-        monkeypatch.setattr(data_loader, "_lookup", {("AT", "1010"): "AT130"})
-        monkeypatch.setattr(data_loader, "_estimates", {})
-        monkeypatch.setattr(data_loader, "_nuts_names", {})
+        monkeypatch.setattr(data_loader.dataset(), "lookup", {("AT", "1010"): "AT130"})
+        monkeypatch.setattr(data_loader.dataset(), "estimates", {})
+        monkeypatch.setattr(data_loader.dataset(), "nuts_names", {})
         db = tmp_path / "cache.db"
-        data_loader._save_to_db(db)
-        assert data_loader._db_is_valid(db) is True
+        data_loader._save_to_db(data_loader.dataset(), db)
+        assert data_loader._db_is_valid(db, data_loader.settings.nuts_version) is True
         # Operator now enables NSPL → cache must be considered invalid.
         monkeypatch.setattr(data_loader.settings, "nspl_url", "https://ons/nspl.zip", raising=False)
-        assert data_loader._db_is_valid(db) is False
+        assert data_loader._db_is_valid(db, data_loader.settings.nuts_version) is False
 
 
 class TestConditionalGet:
@@ -632,7 +632,7 @@ class TestZipCacheWorkerRace:
 
     @pytest.fixture
     def downloads(self, monkeypatch):
-        monkeypatch.setattr(data_loader, "_lookup", {})
+        monkeypatch.setattr(data_loader.dataset("2024"), "lookup", {})
         calls = []
 
         def fake_download(client, url):
@@ -661,7 +661,7 @@ class TestZipCacheWorkerRace:
             return real_unlink(self, *args, **kwargs)
 
         monkeypatch.setattr(Path, "unlink", racing_unlink)
-        assert data_loader._download_and_parse_zip(None, self.URL, "AT", tmp_path) == 1
+        assert data_loader._download_and_parse_zip(data_loader.dataset("2024"), None, self.URL, "AT", tmp_path) == 1
         assert downloads == [self.URL]
 
     def test_fresh_cache_removed_before_read(self, tmp_path, monkeypatch, downloads):
@@ -674,7 +674,7 @@ class TestZipCacheWorkerRace:
             return real_read(self)
 
         monkeypatch.setattr(Path, "read_bytes", racing_read)
-        assert data_loader._download_and_parse_zip(None, self.URL, "AT", tmp_path) == 1
+        assert data_loader._download_and_parse_zip(data_loader.dataset("2024"), None, self.URL, "AT", tmp_path) == 1
         assert downloads == [self.URL]
 
     def test_failed_cache_write_leaves_no_partial_file(self, tmp_path, monkeypatch, downloads):
@@ -685,7 +685,7 @@ class TestZipCacheWorkerRace:
             raise OSError("disk full")
 
         monkeypatch.setattr(Path, "write_bytes", dying_write)
-        assert data_loader._download_and_parse_zip(None, self.URL, "AT", tmp_path) == 1
+        assert data_loader._download_and_parse_zip(data_loader.dataset("2024"), None, self.URL, "AT", tmp_path) == 1
         assert list(tmp_path.iterdir()) == []
 
     def test_failed_write_spares_a_writer_from_another_container(self, tmp_path, monkeypatch, downloads):
@@ -697,7 +697,7 @@ class TestZipCacheWorkerRace:
             raise OSError("disk full")
 
         monkeypatch.setattr(Path, "write_bytes", dying_write)
-        assert data_loader._download_and_parse_zip(None, self.URL, "AT", tmp_path) == 1
+        assert data_loader._download_and_parse_zip(data_loader.dataset("2024"), None, self.URL, "AT", tmp_path) == 1
         assert other.read_bytes() == b"in progress"
 
 
@@ -707,10 +707,10 @@ class TestShortCodeNotEstimated:
     (HU "105" -> Budapest 0.8 via 1052)."""
 
     def test_hu_one_digit_short(self, mock_data):
-        data_loader._lookup.update(
+        data_loader.dataset().lookup.update(
             {("HU", "1052"): "HU110", ("HU", "1053"): "HU110", ("HU", "2031"): "HU120"}
         )
-        data_loader._build_prefix_index()
+        data_loader._build_prefix_index(data_loader.dataset())
         assert lookup("HU", "105") is None
 
     def test_de_two_digits_short(self, mock_data):
@@ -742,8 +742,8 @@ _HU_BORDER = {
 
 @pytest.fixture()
 def hu_border(mock_data):
-    data_loader._lookup.update(_HU_BORDER)
-    data_loader._build_prefix_index()
+    data_loader.dataset().lookup.update(_HU_BORDER)
+    data_loader._build_prefix_index(data_loader.dataset())
     yield
 
 
@@ -794,7 +794,7 @@ class TestApproximateBorderCap:
     def test_neighbour_of_different_length_ignored(self, hu_border):
         # "95" sorts between 9496 and 9500; only same-length codes count,
         # so the HU222 successor 9500 still marks the border.
-        data_loader._lookup[("HU", "95")] = "HU221"
-        data_loader._build_prefix_index()
+        data_loader.dataset().lookup[("HU", "95")] = "HU221"
+        data_loader._build_prefix_index(data_loader.dataset())
         r = self._get("9496")
         assert r["nuts3_confidence"] == 0.5

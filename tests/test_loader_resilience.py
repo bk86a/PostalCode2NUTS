@@ -44,8 +44,8 @@ def loader(tmp_path, monkeypatch):
 
     Returns (serve, calls): `serve` maps country → zip bytes or an int status.
     """
-    for name in ("_lookup", "_estimates", "_nuts_names", "_outward_lookup"):
-        monkeypatch.setattr(data_loader, name, {})
+    monkeypatch.setattr(data_loader, "_datasets", {})
+    monkeypatch.setattr(data_loader.settings, "nuts_versions_raw", "2024")
     monkeypatch.setattr(data_loader.settings, "data_dir", str(tmp_path))
     monkeypatch.setattr(data_loader.settings, "tercet_base_url", BASE)
     monkeypatch.setattr(data_loader.settings, "countries", ["DE", "FR"])
@@ -95,7 +95,7 @@ def _age_db(*, hours: float) -> None:
 
 
 def _countries():
-    return sorted({cc for cc, _ in data_loader._lookup})
+    return sorted({cc for cc, _ in data_loader.dataset().lookup})
 
 
 class TestMalformedUpstream:
@@ -133,7 +133,7 @@ class TestPartialRebuild:
     def test_failed_country_is_carried_forward_and_retried(self, loader, tmp_path):
         serve, calls = loader
         data_loader.load_data()
-        assert data_loader._db_is_valid(_db()) is True
+        assert data_loader._db_is_valid(_db(), data_loader.settings.nuts_version) is True
         _expire_caches(tmp_path)
 
         serve["FR"] = 503
@@ -157,7 +157,7 @@ class TestPartialRebuild:
         data_loader.load_data()
         assert any("pc2024_FR_" in c for c in calls), "start after the window must retry"
         assert data_loader.get_data_stale() is False
-        assert data_loader._db_is_valid(_db()) is True
+        assert data_loader._db_is_valid(_db(), data_loader.settings.nuts_version) is True
 
     def test_complete_rebuild_is_not_marked_partial(self, loader):
         data_loader.load_data()

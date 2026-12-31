@@ -1,13 +1,14 @@
 """PostalCode2NUTS — Postal code to NUTS code lookup API.
 
 Data source: GISCO TERCET flat files
-(c) European Union - GISCO, 2024, postal code point dataset, Licence CC-BY-SA 4.0
+(c) European Union - GISCO, 2026, postal code point dataset, Licence CC-BY-SA 4.0
 """
 
 import asyncio
 import logging
 import time
 from contextlib import asynccontextmanager
+from typing import Annotated, Literal
 from logging.handlers import RotatingFileHandler
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
@@ -24,6 +25,7 @@ from app.estimates_refresh import get_refresh_stale as _get_estimates_refresh_st
 from app.config import settings
 from app.docs import register_docs
 from app.limiter import limiter
+from app.data_loader import dataset as _dataset
 from app.data_loader import (
     get_data_loaded_at,
     get_data_stale,
@@ -43,6 +45,7 @@ from app.models import (
     NUTSResult,
     PatternResponse,
     ResolveResponse,
+    VersionHealth,
 )
 from app.nuts_polygons import load_nuts_pip
 from app.photon_client import PhotonClient
@@ -69,7 +72,7 @@ logger = logging.getLogger(__name__)
 # leave this silencing a logger nobody writes to while the PII leak reopens.
 logging.getLogger(_httpx.__name__).setLevel(logging.WARNING)
 
-_nuts_pip = None  # app.nuts_pip.NutsPip once polygons load
+_nuts_pip: dict = {}  # NUTS version → app.nuts_pip.NutsPip, once polygons load
 _photon_client = None  # app.photon_client.PhotonClient when PC2NUTS_PHOTON_URL set
 _geo_http: _httpx.Client | None = None
 
@@ -128,17 +131,20 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Loading TERCET data (NUTS %s)...", settings.nuts_version)
-    load_data()
-    table = get_lookup_table()
-    estimates = get_estimates_table()
-    names = get_nuts_names()
     logger.info(
-        "Ready — %d postal codes loaded, %d estimates available, %d NUTS names.",
-        len(table),
-        len(estimates),
-        len(names),
+        "Loading TERCET data (NUTS %s; default %s)...",
+        ", ".join(settings.nuts_versions),
+        settings.nuts_version,
     )
+    load_data()
+    for version in settings.nuts_versions:
+        logger.info(
+            "Ready — NUTS %s: %d postal codes loaded, %d estimates available, %d NUTS names.",
+            version,
+            len(get_lookup_table(version)),
+            len(get_estimates_table(version)),
+            len(get_nuts_names(version)),
+        )
     extra = get_extra_source_count()
     if extra:
         logger.info("Extra data sources configured: %d", extra)
@@ -148,21 +154,25 @@ async def lifespan(app: FastAPI):
     # ── NUTS polygons + geocoder for /resolve (#resolve-endpoint) ───────────
     # PIP is only useful with a geocoder to produce coordinates, so the ~160 MB
     # polygon load is skipped entirely in the Lite tier (no PC2NUTS_PHOTON_URL).
-    global _nuts_pip, _photon_client, _geo_http
+    global _photon_client, _geo_http
+    _nuts_pip.clear()
     if _config.settings.photon_url:
-        try:
-            with _httpx.Client() as _dl_client:
-                _nuts_pip = load_nuts_pip(
-                    url=_config.settings.nuts_geojson_url,
-                    path=_config.settings.nuts_geojson_path,
-                    cache_dir=_config.settings.data_dir,
-                    client=_dl_client,
-                    max_bytes=_config.settings.max_download_mb * 1024 * 1024,
+        for version in _config.settings.nuts_versions:
+            try:
+                with _httpx.Client() as _dl_client:
+                    _nuts_pip[version] = load_nuts_pip(
+                        url=_config.settings.geojson_url(version),
+                        path=_config.settings.geojson_path(version),
+                        cache_dir=_config.settings.data_dir,
+                        version=version,
+                        client=_dl_client,
+                        max_bytes=_config.settings.max_download_mb * 1024 * 1024,
+                    )
+                logger.info("NUTS %s polygons loaded — /resolve PIP ready.", version)
+            except Exception:
+                logger.exception(
+                    "NUTS %s polygon load failed — /resolve will serve postal-only for it", version
                 )
-            logger.info("NUTS polygons loaded — /resolve PIP ready.")
-        except Exception:
-            logger.exception("NUTS polygon load failed — /resolve will serve postal-only")
-            _nuts_pip = None
     else:
         logger.info("Lite tier: PC2NUTS_PHOTON_URL unset — geocoding + PIP disabled.")
     if _config.settings.photon_url:
@@ -341,18 +351,39 @@ app.add_middleware(AccessLogMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 
 
-def _available_countries_str() -> str:
+NutsVersionParam = Annotated[
+    Literal["2024", "2027"],
+    Query(
+        description=(
+            "NUTS classification to answer in. NUTS 2027 applies from 1 January 2027; "
+            "pass 2024 for the previous one."
+        ),
+    ),
+]
+
+
+def _require_version(version: str) -> None:
+    """503 when a valid version is not available here; never answer from another one."""
+    if version not in settings.nuts_versions:
+        raise HTTPException(status_code=503, detail=f"NUTS {version} is not served by this instance.")
+    if version != settings.nuts_version and not get_lookup_table(version):
+        raise HTTPException(status_code=503, detail=f"NUTS {version} data is not loaded.")
+
+
+def _available_countries_str(version: str) -> str:
     """Sorted comma-separated list of country codes with loaded data."""
-    return ", ".join(sorted(get_loaded_countries()))
+    return ", ".join(sorted(get_loaded_countries(version)))
 
 
-def _not_found(postal_code: str, cc: str, message: str) -> NUTSResult:
+def _not_found(postal_code: str, cc: str, message: str, version: str) -> NUTSResult:
     """A 200 'no data' answer.
 
     Absence of data is not an HTTP error: the request was well-formed and the
     service answered it. Only a genuinely unknown route yields a 404.
     """
-    return NUTSResult(found=False, message=message, postal_code=postal_code, country_code=cc)
+    return NUTSResult(
+        found=False, message=message, postal_code=postal_code, country_code=cc, nuts_version=version
+    )
 
 
 def _partial_hit_message(result: dict) -> str | None:
@@ -378,6 +409,7 @@ def _partial_hit_message(result: dict) -> str | None:
             ),
         },
         429: {"model": ErrorResponse, "description": "Rate limit exceeded"},
+        503: {"model": ErrorResponse, "description": "The requested NUTS version is not available"},
     },
     summary="Look up NUTS codes for a postal code",
 )
@@ -399,19 +431,22 @@ def lookup_postal_code(
         description="ISO 3166-1 alpha-2 country code (e.g. 'PL', 'AT', 'DE')",
         examples=["PL", "AT", "DE"],
     ),
+    nuts_version: NutsVersionParam = settings.nuts_version,
 ):
+    _require_version(nuts_version)
     cc = normalize_country(country)
     response.headers["Cache-Control"] = f"public, max-age={settings.cache_max_age}"
 
-    if cc not in get_loaded_countries():
+    if cc not in get_loaded_countries(nuts_version):
         return _not_found(
             postal_code,
             cc,
             f"Country '{cc}' is not served by this instance. "
-            f"Available countries: {_available_countries_str()}",
+            f"Available countries: {_available_countries_str(nuts_version)}",
+            nuts_version,
         )
 
-    result = lookup(country, postal_code)
+    result = lookup(country, postal_code, nuts_version)
     if result is None:
         terr = get_territory(cc)
         if terr is not None:
@@ -425,6 +460,7 @@ def lookup_postal_code(
                 postal_code,
                 cc,
                 f"Postal code '{postal_code}' is not a {terr.name} code. {scheme_clause}",
+                nuts_version,
             )
         pattern = POSTAL_PATTERNS.get(cc)
         hint = f" Expected format: {pattern['example']}" if pattern else ""
@@ -432,10 +468,12 @@ def lookup_postal_code(
             postal_code,
             cc,
             f"No NUTS mapping found for postal code '{postal_code}' in country '{cc}'.{hint}",
+            nuts_version,
         )
     return NUTSResult(
         postal_code=postal_code,
         country_code=cc,
+        nuts_version=nuts_version,
         message=_partial_hit_message(result),
         **result,
     )
@@ -518,6 +556,7 @@ def get_pattern(
             ),
         },
         429: {"model": ErrorResponse, "description": "Rate limit exceeded"},
+        503: {"model": ErrorResponse, "description": "The requested NUTS version is not available"},
     },
     summary="Resolve NUTS with a geocoding fallback for weak postal results",
 )
@@ -535,35 +574,39 @@ def resolve_endpoint(
     postal_code: str = Query(..., max_length=20, examples=["3080", "10115"]),
     street: str | None = Query(default=None, max_length=200),
     city: str | None = Query(default=None, max_length=120),
+    nuts_version: NutsVersionParam = settings.nuts_version,
 ):
+    _require_version(nuts_version)
     cc = normalize_country(country)
-    if cc not in get_loaded_countries():
+    if cc not in get_loaded_countries(nuts_version):
         # /resolve carries PII → do not cache.
         response.headers["Cache-Control"] = "no-store"
         return ResolveResponse(
             found=False,
             message=(
                 f"Country '{cc}' is not served by this instance. "
-                f"Available countries: {_available_countries_str()}"
+                f"Available countries: {_available_countries_str(nuts_version)}"
             ),
             country_code=cc,
             postal_code=postal_code,
+            nuts_version=nuts_version,
             resolved_via="none",
             match_type=None,
             geocode=GeocodeInfo(status="not_attempted"),
         )
     geocode_fn = _photon_client.geocode if _photon_client is not None else None
-    if _nuts_pip is None:
+    pip = _nuts_pip.get(nuts_version)
+    if pip is None:
         geocode_fn = None  # PIP unavailable → cannot resolve a coordinate
     result = _resolve(
         cc,
         postal_code,
         street,
         city,
-        lookup_fn=lookup,
+        lookup_fn=lambda c, p: lookup(c, p, nuts_version),
         geocode_fn=geocode_fn,
-        pip=_nuts_pip,
-        name_fn=lambda code: get_nuts_names().get(code),
+        pip=pip,
+        name_fn=lambda code: get_nuts_names(nuts_version).get(code),
         threshold=settings.resolve_confidence_threshold,
         snap_km=settings.pip_snap_km,
     )
@@ -579,6 +622,7 @@ def resolve_endpoint(
             f"in country '{cc}'. Neither the postal lookup nor the geocoding "
             f"fallback produced a match."
         ),
+        nuts_version=nuts_version,
         **result,
     )
 
@@ -634,6 +678,17 @@ def health(response: Response):
         total_estimates=len(estimates),
         total_nuts_names=len(get_nuts_names()),
         nuts_version=settings.nuts_version,
+        nuts_versions={
+            v: VersionHealth(
+                postal_codes=len(get_lookup_table(v)),
+                estimates=len(get_estimates_table(v)),
+                nuts_names=len(get_nuts_names(v)),
+                data_stale=_dataset(v).stale,
+                last_updated=get_data_loaded_at(v),
+                pip_ready=v in _nuts_pip,
+            )
+            for v in settings.nuts_versions
+        },
         extra_sources=get_extra_source_count(),
         patterns_version=PATTERNS_META.get("version", "unknown"),
         data_stale=stale,
@@ -641,7 +696,7 @@ def health(response: Response):
         token_db_stale=token_db_stale,
         estimates_refresh_stale=_get_estimates_refresh_stale(),
         geocoder_configured=bool(_config.settings.photon_url),
-        pip_ready=_nuts_pip is not None,
+        pip_ready=all(v in _nuts_pip for v in settings.nuts_versions),
         territories=territory_count(),
     )
 
@@ -737,18 +792,15 @@ async def admin_memory(request: Request) -> JSONResponse:
     from app import data_loader as _dl
     from app.limiter import limiter as _limiter
 
-    sizes: dict[str, int] = {
-        "data_loader._lookup": len(_dl._lookup),
-        "data_loader._estimates": len(_dl._estimates),
-        "data_loader._prefix_index_countries": len(_dl._prefix_index),
-        "data_loader._prefix_index_total_entries": sum(
-            sum(len(v) for v in idx.values()) for idx in _dl._prefix_index.values()
-        ),
-        "data_loader._nuts_names": len(_dl._nuts_names),
-        "data_loader._single_nuts3": len(_dl._single_nuts3),
-        "data_loader._country_fallback": len(_dl._country_fallback),
-        "auth._db_tokens": len(_auth._db_tokens),
-    }
+    sizes: dict[str, int] = {"auth._db_tokens": len(_auth._db_tokens)}
+    for version in settings.nuts_versions:
+        ds = _dl.dataset(version)
+        for name in ("lookup", "estimates", "nuts_names", "single_nuts3", "country_fallback"):
+            sizes[f"data_loader.{version}.{name}"] = len(getattr(ds, name))
+        sizes[f"data_loader.{version}.prefix_index_countries"] = len(ds.prefix_index)
+        sizes[f"data_loader.{version}.prefix_index_total_entries"] = sum(
+            sum(len(v) for v in idx.values()) for idx in ds.prefix_index.values()
+        )
     storage = getattr(_limiter, "_storage", None)
     if storage is not None:
         for attr in ("storage", "expirations", "events", "locks"):

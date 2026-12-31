@@ -2,7 +2,7 @@
 
 When PC2NUTS_ESTIMATES_REFRESH_URL is set, a per-worker asyncio task fetches
 the URL on every PC2NUTS_ESTIMATES_REFRESH_INTERVAL_SECONDS tick (default 24 h),
-parses the body, and full-replaces the in-memory _estimates dict if the
+parses the body, and full-replaces that version's in-memory estimates if the
 content has changed and passes a 50% relative-row sanity guard.
 
 Defaults preserve the current single-source behaviour: when the URL setting
@@ -49,6 +49,11 @@ class RefreshResult:
     new_count: int
     skipped_rows: int = 0
     reason: str = ""
+
+
+def _table() -> dict:
+    """The live estimates table the refresh URL feeds."""
+    return data_loader.get_estimates_table(settings.estimates_refresh_nuts_version)
 
 
 def get_refresh_stale() -> Optional[bool]:
@@ -127,7 +132,7 @@ async def refresh_estimates_once(
     """
     global _last_hash, _last_etag, _last_modified, _stale
 
-    previous_count = len(data_loader._estimates)
+    previous_count = len(_table())
 
     if not settings.estimates_refresh_url:
         return RefreshResult(
@@ -140,7 +145,7 @@ async def refresh_estimates_once(
         # Recompute previous_count under the lock so the result reflects the
         # state we're actually transitioning from (a previous concurrent call
         # may have just finished and changed _estimates while we were waiting).
-        previous_count = len(data_loader._estimates)
+        previous_count = len(_table())
 
         own_client = client is None
         if own_client:
@@ -214,7 +219,7 @@ async def refresh_estimates_once(
 
         # Readers in the threadpool never take _data_lock, so the table must be
         # swapped as one reference, not cleared and refilled in place.
-        new_count = data_loader.publish_estimates(new_dict)
+        new_count = data_loader.publish_estimates(new_dict, settings.estimates_refresh_nuts_version)
 
         _last_hash = new_hash
         _last_etag = headers.get("etag")

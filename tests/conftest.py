@@ -90,6 +90,33 @@ MOCK_NUTS_NAMES = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _no_startup_download(monkeypatch):
+    """Starting the app in a test must never fetch or build the real tables.
+
+    Tests of load_data() itself call data_loader.load_data directly, against a
+    mock upstream. Tests that reload app.main have to patch it again.
+    """
+    import app.main
+
+    monkeypatch.setattr(app.main, "load_data", lambda: None)
+
+
+@pytest.fixture()
+def mock_data_2024(mock_data):
+    """A NUTS 2024 dataset next to the default one, differing for BE 2000."""
+    ds = data_loader.dataset("2024")
+    ds.lookup.update({("BE", "1000"): "BE100", ("BE", "2000"): "BE211", ("DE", "10115"): "DE300"})
+    ds.nuts_names.update({"BE211": "Arr. Antwerpen (2024)"})
+    data_loader._build_prefix_index(ds)
+    default = data_loader.dataset()
+    default.lookup.update({("BE", "1000"): "BE100", ("BE", "2000"): "BE261"})
+    default.nuts_names.update({"BE261": "Arr. Antwerpen (2027)"})
+    data_loader._build_prefix_index(default)
+    yield
+    data_loader._datasets.pop("2024")
+
+
 @pytest.fixture()
 def mock_data():
     """Populate data_loader module globals with minimal test data.
@@ -98,49 +125,49 @@ def mock_data():
     and _country_fallback. Restores original state on teardown.
     """
     # Save originals
-    orig_lookup = data_loader._lookup.copy()
-    orig_estimates = data_loader._estimates.copy()
-    orig_names = data_loader._nuts_names.copy()
-    orig_prefix = {k: dict(v) for k, v in data_loader._prefix_index.items()}
-    orig_single = data_loader._single_nuts3.copy()
-    orig_fallback = data_loader._country_fallback.copy()
-    orig_outward = data_loader._outward_lookup.copy()
-    orig_sorted = data_loader._sorted_codes.copy()
+    orig_lookup = data_loader.dataset().lookup.copy()
+    orig_estimates = data_loader.dataset().estimates.copy()
+    orig_names = data_loader.dataset().nuts_names.copy()
+    orig_prefix = {k: dict(v) for k, v in data_loader.dataset().prefix_index.items()}
+    orig_single = data_loader.dataset().single_nuts3.copy()
+    orig_fallback = data_loader.dataset().country_fallback.copy()
+    orig_outward = data_loader.dataset().outward_lookup.copy()
+    orig_sorted = data_loader.dataset().sorted_codes.copy()
 
     from app import territories
 
     territories.load_territories()
 
     # Populate
-    data_loader._lookup.clear()
-    data_loader._lookup.update(MOCK_LOOKUP)
-    data_loader._estimates.clear()
-    data_loader._estimates.update(MOCK_ESTIMATES)
-    data_loader._nuts_names.clear()
-    data_loader._nuts_names.update(MOCK_NUTS_NAMES)
-    data_loader._build_prefix_index()
-    data_loader._outward_lookup.clear()
-    data_loader._build_outward_index("UK")
+    data_loader.dataset().lookup.clear()
+    data_loader.dataset().lookup.update(MOCK_LOOKUP)
+    data_loader.dataset().estimates.clear()
+    data_loader.dataset().estimates.update(MOCK_ESTIMATES)
+    data_loader.dataset().nuts_names.clear()
+    data_loader.dataset().nuts_names.update(MOCK_NUTS_NAMES)
+    data_loader._build_prefix_index(data_loader.dataset())
+    data_loader.dataset().outward_lookup.clear()
+    data_loader._build_outward_index(data_loader.dataset(), "UK")
 
     yield
 
     # Restore
-    data_loader._lookup.clear()
-    data_loader._lookup.update(orig_lookup)
-    data_loader._estimates.clear()
-    data_loader._estimates.update(orig_estimates)
-    data_loader._nuts_names.clear()
-    data_loader._nuts_names.update(orig_names)
-    data_loader._prefix_index.clear()
-    data_loader._prefix_index.update(orig_prefix)
-    data_loader._single_nuts3.clear()
-    data_loader._single_nuts3.update(orig_single)
-    data_loader._country_fallback.clear()
-    data_loader._country_fallback.update(orig_fallback)
-    data_loader._outward_lookup.clear()
-    data_loader._outward_lookup.update(orig_outward)
-    data_loader._sorted_codes.clear()
-    data_loader._sorted_codes.update(orig_sorted)
+    data_loader.dataset().lookup.clear()
+    data_loader.dataset().lookup.update(orig_lookup)
+    data_loader.dataset().estimates.clear()
+    data_loader.dataset().estimates.update(orig_estimates)
+    data_loader.dataset().nuts_names.clear()
+    data_loader.dataset().nuts_names.update(orig_names)
+    data_loader.dataset().prefix_index.clear()
+    data_loader.dataset().prefix_index.update(orig_prefix)
+    data_loader.dataset().single_nuts3.clear()
+    data_loader.dataset().single_nuts3.update(orig_single)
+    data_loader.dataset().country_fallback.clear()
+    data_loader.dataset().country_fallback.update(orig_fallback)
+    data_loader.dataset().outward_lookup.clear()
+    data_loader.dataset().outward_lookup.update(orig_outward)
+    data_loader.dataset().sorted_codes.clear()
+    data_loader.dataset().sorted_codes.update(orig_sorted)
 
 
 @pytest.fixture()

@@ -17,8 +17,6 @@ import httpx2 as httpx
 from app.data_loader import _get_capped, _write_atomic
 from app.nuts_pip import NutsPip, load_nuts3_features
 
-_CACHE_NAME = "ref-nuts-polygons.geojson.zip"
-
 logger = logging.getLogger(__name__)
 
 
@@ -30,6 +28,7 @@ def load_nuts_pip(
     url: str,
     path: str,
     cache_dir: str,
+    version: str,
     client: httpx.Client | None,
     max_bytes: int = _DEFAULT_MAX_BYTES,
 ) -> NutsPip:
@@ -40,7 +39,7 @@ def load_nuts_pip(
     """
     if path:
         return NutsPip(load_nuts3_features(path))
-    cache = Path(cache_dir) / _CACHE_NAME
+    cache = Path(cache_dir) / f"ref-nuts-polygons-{version}.geojson.zip"
     if cache.exists() and not zipfile.is_zipfile(cache):
         # A bad cached file would otherwise disable PIP on every boot.
         logger.warning("Cached %s is not a valid ZIP; deleting and re-downloading", cache.name)
