@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [3.3.11] - 2026-12-31
+
+### Changed
+
+- `requirements.lock` pins fastapi 0.168.4, httpx2 2.18.2 and httpcore2 2.18.2,
+  matching the raised floors in `requirements.txt` (#241). Other pins unchanged.
+- Refreshed the `python:3.15-slim` base image digest (#240).
+
 ## [3.3.10] - 2026-12-24
 
 ### Changed
