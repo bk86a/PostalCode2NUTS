@@ -1,4 +1,4 @@
-FROM python:3.14-slim
+FROM python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 
 WORKDIR /app
 
@@ -10,7 +10,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.lock ./requirements.lock
-RUN pip install --no-cache-dir -r requirements.lock
+RUN pip install --no-cache-dir --require-hashes -r requirements.lock
 
 RUN useradd -r -s /bin/false appuser \
     && mkdir -p /app/data \

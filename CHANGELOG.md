@@ -6,6 +6,84 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [3.3.11] - 2026-12-31
+
+### Changed
+
+- `requirements.lock` pins fastapi 0.168.4, httpx2 2.18.2 and httpcore2 2.18.2,
+  matching the raised floors in `requirements.txt` (#241). Other pins unchanged.
+- Refreshed the `python:3.15-slim` base image digest (#240).
+
+## [3.3.10] - 2026-12-24
+
+### Changed
+
+- `requirements.lock` pins fastapi 0.168.1, uvicorn 0.58.0 and idna 3.22,
+  matching the raised floors in `requirements.txt` (#237). Other pins unchanged.
+
+## [3.3.9] - 2026-12-17
+
+### Changed
+
+- `requirements.lock` pins fastapi 0.166.0, uvicorn 0.56.0, httpx2 2.18.1,
+  httpcore2 2.18.1, pydantic-settings 2.16.4 and idna 3.21, matching the raised
+  floors in `requirements.txt` (#235). Other pins unchanged.
+- Lock header: regenerate into a fresh file; compiling over the existing lock
+  reuses stale hashes for bumped pins.
+
+## [3.3.8] - 2026-12-10
+
+### Changed
+
+- `requirements.lock` pins uvicorn 0.55.0, httpx2 2.17.0 and httpcore2 2.17.0,
+  matching the raised floors in `requirements.txt` (#233). Other pins unchanged.
+
+## [3.3.7] - 2026-12-03
+
+### Changed
+
+- `requirements.lock` pins fastapi 0.165.0, pydantic 2.14.4 and pydantic-core
+  2.50.5, matching the raised floors in `requirements.txt` (#231). Other pins
+  unchanged.
+- Dev: ruff floor raised to 0.17.6 (#230).
+
+## [3.3.6] - 2026-11-24
+
+### Changed
+
+- Docker base image moved to `python:3.15-slim`, pinned by digest (#224).
+- `requirements.lock` pins httpx2 and httpcore2 2.16.2, matching the raised
+  `httpx2>=2.16.2` floor in `requirements.txt` (#225), and is now compiled
+  for Python 3.15. Other pins unchanged.
+
+## [3.3.5] - 2026-11-24
+
+### Security
+
+- Every response now carries `X-Content-Type-Options: nosniff` and
+  `Cross-Origin-Resource-Policy: same-origin` (flagged by an OWASP ZAP API
+  scan). CORP does not apply to CORS requests, so cross-origin API use via
+  `PC2NUTS_CORS_ORIGINS` is unaffected.
+- A failed token-DB refresh now logs only the exception type, not its
+  message, so a driver error that echoes the connection URL or auth token
+  cannot leak it into logs (flagged by Semgrep).
+- `GET /` no longer builds its links from the request `Host` header, which
+  a client could spoof. Set the new `PC2NUTS_PUBLIC_BASE_URL` to the
+  service's public URL; when it is unset the old behaviour remains, with
+  `Vary: Host` added (#221).
+- Swagger UI (`/documentation`) and ReDoc (`/redoc`) now load exact
+  versions (swagger-ui-dist 5.34.1, redoc 2.5.4) from jsDelivr with
+  Subresource Integrity, instead of floating `@5`/`@2` tags. ReDoc no longer
+  loads Google Fonts. Both pages honour `root_path` (#223).
+
+### Changed
+
+- Docker base image pinned by digest; `requirements.lock` is now hash-locked
+  and installed with `pip --require-hashes`. Pinned versions are unchanged
+  (#222).
+- CI actions pinned to commit SHAs; Dependabot waits 7 days before
+  proposing new releases (#220).
+
 ## [3.3.4] - 2026-11-19
 
 ### Changed

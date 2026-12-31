@@ -228,6 +228,24 @@ class TestRootEndpoint:
         assert "health" in data["links"]
         assert data["links"]["source"] == "https://github.com/bk86a/PostalCode2NUTS"
 
+    def test_root_links_ignore_host_when_public_base_url_set(self, client, monkeypatch):
+        from app import main
+
+        monkeypatch.setattr(main.settings, "public_base_url", "https://api.example.org/")
+        resp = client.get("/", headers={"Host": "evil.example"})
+        links = resp.json()["links"]
+        assert links["openapi"] == "https://api.example.org/openapi.json"
+        assert "evil.example" not in resp.text
+        assert "host" not in resp.headers.get("vary", "").lower()
+
+    def test_root_varies_on_host_without_public_base_url(self, client, monkeypatch):
+        from app import main
+
+        monkeypatch.setattr(main.settings, "public_base_url", "")
+        resp = client.get("/", headers={"Host": "other.example"})
+        assert resp.json()["links"]["openapi"] == "http://other.example/openapi.json"
+        assert "host" in resp.headers["vary"].lower()  # CORS may append Origin
+
     def test_root_not_in_schema(self, client):
         # include_in_schema=False — must not appear in /openapi.json paths
         resp = client.get("/openapi.json")
@@ -706,3 +724,19 @@ class TestAlbaniaEndpoint:
         resp = client.get("/lookup", params={"postal_code": "AL-1001", "country": "AL"})
         assert resp.status_code == 200
         assert resp.json()["nuts3"] == "AL022"
+
+
+class TestSecurityHeaders:
+    def test_headers_on_success(self, client):
+        resp = client.get("/health")
+        assert resp.headers["x-content-type-options"] == "nosniff"
+        assert resp.headers["cross-origin-resource-policy"] == "same-origin"
+
+    def test_headers_on_error(self, client):
+        resp = client.get("/lookup", params={"country": "DE"})  # missing postal_code -> 422
+        assert resp.status_code >= 400
+        assert resp.headers["x-content-type-options"] == "nosniff"
+
+    def test_headers_on_openapi(self, client):
+        resp = client.get("/openapi.json")
+        assert resp.headers["x-content-type-options"] == "nosniff"

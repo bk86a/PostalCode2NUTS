@@ -22,6 +22,7 @@ from app import __version__, config as _config
 from app.auth import AuthMiddleware, is_trusted_request
 from app.estimates_refresh import get_refresh_stale as _get_estimates_refresh_stale
 from app.config import settings
+from app.docs import register_docs
 from app.limiter import limiter
 from app.data_loader import (
     get_data_loaded_at,
@@ -106,6 +107,22 @@ class AccessLogMiddleware(BaseHTTPMiddleware):
             duration_ms,
             log_suffix,
         )
+        return response
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """Set hardening headers on every response.
+
+    nosniff stops browsers MIME-sniffing JSON into something executable;
+    Cross-Origin-Resource-Policy blocks cross-site no-cors embedding of
+    responses. CORP does not apply to CORS fetches, so the CORS-enabled
+    public API keeps working from other origins.
+    """
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
         return response
 
 
@@ -242,9 +259,12 @@ app = FastAPI(
     ),
     version=__version__,
     lifespan=lifespan,
-    docs_url=settings.docs_url if settings.docs_enabled else None,
-    redoc_url="/redoc" if settings.docs_enabled else None,
+    # Docs pages are served by app.docs (pinned, SRI-checked CDN assets).
+    docs_url=None,
+    redoc_url=None,
 )
+if settings.docs_enabled:
+    register_docs(app, settings.docs_url, "/redoc")
 app.state.limiter = limiter
 
 
@@ -318,6 +338,7 @@ if settings.cors_origins:
 
 app.add_middleware(AuthMiddleware)
 app.add_middleware(AccessLogMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 
 
 def _available_countries_str() -> str:
@@ -569,7 +590,13 @@ def resolve_endpoint(
 )
 def root(request: Request, response: Response):
     response.headers["Cache-Control"] = f"public, max-age={settings.cache_max_age}"
-    base = str(request.base_url).rstrip("/")
+    if settings.public_base_url:
+        base = settings.public_base_url.rstrip("/")
+    else:
+        # Links derive from the client-supplied Host header: keep shared caches
+        # from serving one Host's links to clients using another.
+        response.headers["Vary"] = "Host"
+        base = str(request.base_url).rstrip("/")
     return {
         "service": "PostalCode2NUTS",
         "version": __version__,
